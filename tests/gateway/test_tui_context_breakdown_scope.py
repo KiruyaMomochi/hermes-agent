@@ -325,14 +325,15 @@ def test_an_idle_read_reaches_no_credential_or_cloud_api_and_keeps_a_measured_re
     # The endpoint the last call ran on holds over config (env can outrank config at runtime).
     from types import SimpleNamespace
     from agent.model_metadata import save_context_length
-    save_context_length('m-x', 'https://old.example/v1', 8192)
-    save_context_length('m-x', 'https://new.example/v1', 32768)
+    # Supported cached windows keep this test focused on route selection, not stale-cache rejection.
+    save_context_length('m-x', 'https://old.example/v1', 131072)
+    save_context_length('m-x', 'https://new.example/v1', 262144)
     ran = SimpleNamespace(model_config={'_context_route': {
         'model': 'm-x', 'provider': 'custom', 'base_url': 'https://old.example/v1'}})
     route = {'model': {'default': 'm-x', 'provider': 'custom', 'base_url': 'https://old.example/v1'}}
-    assert _idle_lookup(route, 'm-x', ran) == 8192
-    assert _idle_lookup({'model': {**route['model'], 'base_url': 'https://new.example/v1'}}, 'm-x', ran) == 8192
-    assert _idle_lookup({'model': {**route['model'], 'base_url': 'https://new.example/v1'}}, 'm-x') == 32768
+    assert _idle_lookup(route, 'm-x', ran) == 131072
+    assert _idle_lookup({'model': {**route['model'], 'base_url': 'https://new.example/v1'}}, 'm-x', ran) == 131072
+    assert _idle_lookup({'model': {**route['model'], 'base_url': 'https://new.example/v1'}}, 'm-x') == 262144
     # A provider-confirmed Bedrock window persisted on disk still answers offline.
     from agent.model_metadata import save_provider_context_length
     save_provider_context_length(arn, 'https://bedrock-runtime.us-east-1.amazonaws.com', 300_000, provider='bedrock')
