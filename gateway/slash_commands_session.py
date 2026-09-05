@@ -900,6 +900,8 @@ class GatewaySessionCommandsMixin:
                 return t("gateway.compress.nothing_to_do")
             if result.status != "compressed":
                 return "\n".join(render_compress_result(result))
+            if result.summary and result.summary.get("noop"):
+                return "\n".join(render_compress_result(result))
             compacted_id = session_entry.session_id  # the persist below moves it to a rotation's child
             await self._persist_manual_compression(tmp_agent, session_entry, source, result.after_messages,
                                                    touch_activity=compaction_persists_session_activity(tmp_agent, trigger))
