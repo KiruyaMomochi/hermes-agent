@@ -76,3 +76,18 @@ def test_invalidation_evicts_in_process_probe_caches_when_the_lock_is_unavailabl
     assert ("model-a", base_url) not in mm._LOCAL_CTX_PROBE_CACHE
     assert ("ollama_show", "model-a", base_url) not in mm._LOCAL_CTX_PROBE_CACHE
     assert not [k for k in mm._BEDROCK_PROBE_FAILURE_CACHE if k[1:3] == (base_url, "model-a")]
+
+
+def test_subminimum_cache_is_declined_offline_without_mutating_disk():
+    from agent.model_metadata_cache import validate_cached_context_length
+    from agent.model_metadata_http import offline
+
+    base_url = "https://proxy.example/v1"
+    mm.save_context_length("custom-model", base_url, 32_768)
+    path = mm._get_context_cache_path()
+    original = path.read_bytes()
+    with offline():
+        assert validate_cached_context_length("custom-model", base_url, 32_768) is None
+    assert path.read_bytes() == original
+    assert validate_cached_context_length("custom-model", base_url, 32_768) is None
+    assert mm.get_cached_context_length("custom-model", base_url) is None
