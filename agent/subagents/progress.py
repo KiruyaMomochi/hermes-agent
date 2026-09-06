@@ -10,6 +10,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from agent.subagents.registry import _active_subagents, _active_subagents_lock
+from tools.registry import prompt_override
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
@@ -183,13 +184,21 @@ def _build_child_system_prompt(
     # The goal and its context are the child's first user turn (``child_task_message``). Nothing
     # per-task belongs here: sibling children then send one identical system prompt, which is what
     # lets them read each other's prompt cache (tools included, on providers that order them after it).
-    parts = ["You are a focused subagent working on a specific delegated task."]
+    identity = prompt_override("SUBAGENT_IDENTITY_PROMPT")
+    parts = [identity if isinstance(identity, str) else "You are a focused subagent working on a specific delegated task."]
     if workspace_path and str(workspace_path).strip():
-        parts.append(
+        workspace_note = (
             "\nWORKSPACE PATH:\n"
             f"{workspace_path}\n"
             "Use this exact path for local repository/workdir operations unless the task explicitly says otherwise."
         )
+        template = prompt_override("SUBAGENT_WORKSPACE_PATH_NOTE")
+        if isinstance(template, str):
+            try:
+                workspace_note = template.format(workspace_path=workspace_path)
+            except (KeyError, ValueError):
+                logger.debug("Invalid SUBAGENT_WORKSPACE_PATH_NOTE template", exc_info=True)
+        parts.append(workspace_note)
         # Project context files (AGENTS.md / CLAUDE.md / .cursorrules ...) via the SAME discovery/priority/cap logic
         # as the main agent's prompt: children are built with skip_context_files=True, so without this a subagent
         # works in a repo blind to its conventions. SOUL.md is skipped (identity belongs to the parent).
@@ -201,8 +210,10 @@ def _build_child_system_prompt(
             from agent.prompt_builder import build_context_files_prompt
             _ctx_files = build_context_files_prompt(cwd=str(workspace_path), skip_soul=True)
         if _ctx_files.strip():
-            parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
-    parts.append(_COMPLETION_INSTRUCTIONS)
+            intro = prompt_override("SUBAGENT_CONTEXT_FILES_INTRO")
+            parts.append((intro if isinstance(intro, str) else _CONTEXT_FILES_INTRO) + _ctx_files.strip())
+    completion = prompt_override("SUBAGENT_COMPLETION_INSTRUCTIONS")
+    parts.append(completion if isinstance(completion, str) else _COMPLETION_INSTRUCTIONS)
     if role == "orchestrator":
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE
         parts.append(
@@ -225,7 +236,11 @@ def child_task_message(goal: str, context: Optional[str]) -> str:
         return goal
     from agent.prompt_cache_boundary import register_stable_prefix
 
-    prefix = f"CONTEXT:\n{context}\n\nTASK:\n"
+    ctx_hdr = prompt_override("SUBAGENT_CONTEXT_HEADER")
+    task_hdr = prompt_override("SUBAGENT_TASK_HEADER")
+    ctx_hdr = ctx_hdr if isinstance(ctx_hdr, str) else "CONTEXT:\n"
+    task_hdr = task_hdr if isinstance(task_hdr, str) else "\n\nTASK:\n"
+    prefix = f"{ctx_hdr}{context}{task_hdr}"
     register_stable_prefix(prefix)
     return prefix + goal
 

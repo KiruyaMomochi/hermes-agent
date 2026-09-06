@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from agent.message_metadata import MERGED_TURN_PREFIX
+from tools.notice_text import notice_prefixes
 from tools.todo_tool import TODO_INJECTION_FOOTER, TODO_INJECTION_HEADER
 
 _SYNTHETIC_USER_PREFIXES = (
@@ -46,7 +47,8 @@ def has_scaffolding_flag(message: dict) -> bool:
 
 def is_user_role_scaffolding(message: dict) -> bool:
     """A runtime row in the user role, by flag or opening text (nudges, task-list snapshots, single background-process completion and watch-match notices)."""
-    return has_scaffolding_flag(message) or _message_text(message).strip().startswith(_SYNTHETIC_USER_PREFIXES)
+    return has_scaffolding_flag(message) or _message_text(message).strip().startswith(
+        _SYNTHETIC_USER_PREFIXES + notice_prefixes("process"))
 
 
 # A footer closes the block only on a line of its own, and ``close_todo_snapshot`` indents any such
