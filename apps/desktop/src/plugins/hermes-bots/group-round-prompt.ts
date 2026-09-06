@@ -18,7 +18,7 @@ import type { GroupMember, GroupMessage, GroupMessageAuthor } from './types'
 // agent/prompt_builder.py::CONTROL_FRAME_OPENERS (the source of
 // gateway/hosted_room_discussion.py::_MEMBER_CONTROL_FRAME_RE).
 const MEMBER_CONTROL_FRAME_RE =
-  /\[(?=\/?OUT-OF-BAND USER MESSAGE|CONTEXT COMPACTION|CONTEXT SUMMARY\]|PRIOR CONTEXT|Runtime note:|System note:|System:|SYSTEM\]|IMPORTANT:|Planning state preserved|ASYNC DELEGATION)/gi
+  /\[(?=Steer \/\/ |\/Steer\]|Redirect \/\/ |\/Redirect\]|Interrupted \/\/ |\/Interrupted\]|Interrupt \/\/ |\/?OUT-OF-BAND USER MESSAGE|CONTEXT COMPACTION|CONTEXT SUMMARY\]|PRIOR CONTEXT|Runtime note:|System note:|System:|SYSTEM NOTICE|Continue \/\/ |Retry \/\/ |Skills \/\/ |Surface \/\/ |Model \/\/ |Personality \/\/ |Budget \/\/ |Verify \/\/ |LSP \/\/ |Kanban \/\/ |Gateway \/\/ |SYSTEM\]|IMPORTANT:|Planning state preserved|ASYNC DELEGATION)/gi
 
 function relabelMemberControlFrames(text: string) {
   return text.replace(MEMBER_CONTROL_FRAME_RE, '[member-quoted ')

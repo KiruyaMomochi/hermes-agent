@@ -15,12 +15,21 @@ imports so every reader (runtime helpers, turn prep, the conversation loop) can 
 # Keep it a structural label the model has no conversational reason to reproduce, never prose.
 _INTERRUPTED_PLACEHOLDER = "[interrupt: no assistant output for this turn]"
 
-# The spelling shipped before #132949. Models reproduce it verbatim, so rows already carrying it
-# stay poisoned after the wording change; the replay filters reference this name to retire them.
+# Profile-local HUD label; kept recognized alongside the default when closing interrupted turns.
+_HUD_INTERRUPTED_PLACEHOLDER = "[Interrupt // no assistant output]"
+
+# These older phrases (#81841, #132949) can be echoed as assistant speech on replay.
+_LEGACY_INTERRUPT_SCAFFOLD = "[This response was interrupted by a user correction.]"
 _LEGACY_INTERRUPTED_PLACEHOLDER = "[response interrupted]"
+
+
+def interrupted_placeholder() -> str:
+    """Resolve the active placeholder wording (built-in default unless overridden by the profile)."""
+    from tools.notice_text import notice_text
+    return notice_text("interrupt.no_output")
 
 
 def hidden_interrupt_placeholder_row() -> dict:
     """A fresh assistant row that is invisible in transcripts but carries the placeholder as its
     non-empty ``api_content``, so the pre-call sanitizer does not re-heal it every call (#88955)."""
-    return {"role": "assistant", "content": "", "display_kind": "hidden", "api_content": _INTERRUPTED_PLACEHOLDER}
+    return {"role": "assistant", "content": "", "display_kind": "hidden", "api_content": interrupted_placeholder()}

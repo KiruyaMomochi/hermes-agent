@@ -40,6 +40,7 @@ const COMPARED_FIELDS = [
   'pluginCard',
   'id',
   'role',
+  'displayKind',
   'pending',
   'error',
   // Structured failure layer — drives the error card's title and action row,
@@ -223,6 +224,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
     a.messageUid !== b.messageUid ||
     !persistedTurnsEquivalent(a.persistedTurn, b.persistedTurn) ||
     a.role !== b.role ||
+    a.displayKind !== b.displayKind ||
     a.durableComplete !== b.durableComplete ||
     a.recovered !== b.recovered ||
     a.pending !== b.pending ||

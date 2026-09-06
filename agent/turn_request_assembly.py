@@ -20,6 +20,7 @@ from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
 from agent.turn_context import build_api_messages
 from agent.turn_empty_response import add_empty_response_retry_hint
+from session_rules.turns import _CODEX_INCOMPLETE_NUDGES
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -95,7 +96,7 @@ def assemble_api_request(
     are injected only after whitespace normalization, the orphan sweep, thinking-only drop /
     user merge and surrogate stripping, so the same row's bytes never vary across turns."""
     from agent.conversation_loop import (
-        _CODEX_INCOMPLETE_NUDGE, _apply_context_engine_selection, _canonicalize_api_tool_calls,
+        _apply_context_engine_selection, _canonicalize_api_tool_calls,
         _clone_message_for_send, _midturn_request_pressure_tokens, _pressure_with_real_floor,
     )
     from agent.model_metadata import (
@@ -173,9 +174,14 @@ def assemble_api_request(
     # provider, #67321) the synthetic continuation nudge is Codex-only control text: drop it
     # alongside the opaque replay state.
     _cross_protocol = agent.api_mode != "codex_responses"
+    if _cross_protocol:
+        from tools.notice_text import notice_text
+        _nudge_markers = (*_CODEX_INCOMPLETE_NUDGES, notice_text("retry.codex_incomplete"))
+    else:
+        _nudge_markers = ()
     api_messages = agent._drop_thinking_only_and_merge_users(
         api_messages, drop_codex_reasoning_items=_cross_protocol,
-        drop_nudge_marker=_CODEX_INCOMPLETE_NUDGE if _cross_protocol else None,
+        drop_nudge_markers=_nudge_markers,
     )
 
     # Normalize whitespace and tool-call JSON for bit-perfect prefixes across turns

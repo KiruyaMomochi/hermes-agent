@@ -19,6 +19,9 @@ from typing import Any, Dict, List, Tuple
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import hand_back_unapplied_redirect, interrupt_issuer, interrupted_during_api_call_reason
 from agent.route_verdicts import route_visit
+from agent.agent_runtime_helpers_placeholders import (
+    _LEGACY_INTERRUPT_SCAFFOLD, _LEGACY_INTERRUPTED_PLACEHOLDER, interrupted_placeholder,
+)
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
@@ -74,19 +77,16 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
         or budget.max_total <= 1
         or budget.max_total >= sys.maxsize
         or getattr(agent, "_iteration_budget_warning_injected", False)
-        or budget.used < min(ratio * budget.max_total, budget.max_total - 1)
+        or (used := budget.used) < min(ratio * budget.max_total, budget.max_total - 1)
     ):
         return False
-    notice = ITERATION_BUDGET_WARNING_TEMPLATE.format(
-        used=budget.used, maximum=budget.max_total
+    from tools.notice_text import notice_text, render_notice
+    notice = render_notice(
+        "budget.iteration_warning",
+        used=used, maximum=budget.max_total, remaining=budget.max_total - used,
     )
     if kanban_worker:
-        notice += (
-            " While tools are still available, call kanban_complete only if all task "
-            "requirements are verified, or kanban_request_review if it is ready for "
-            "review; otherwise persist a kanban_comment handoff and "
-            "continue. A diff or commit alone is not completion evidence."
-        )
+        notice += notice_text("budget.kanban_addendum")
     # Only the current tool-result tail is mutable; an older turn may already be cached.
     from agent.context_compressor import _DB_PERSISTED_MARKER
     if (not messages or messages[-1].get("role") != "tool"
@@ -153,16 +153,8 @@ def _sync_active_system_prompt_for_route(agent: Any, active_system_prompt: Any, 
 # losing the second row's checkpoint ``api_content``. Neutralise a copy instead.
 def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     """(new list, neutralised); never mutates ``seq`` or its row dicts."""
-    from agent.agent_runtime_helpers_placeholders import (
-        _INTERRUPTED_PLACEHOLDER,
-        _LEGACY_INTERRUPTED_PLACEHOLDER,
-    )
-    from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
-    # Retire only spellings that predate the #132949 wording change: the scaffold
-    # (#81841) and the old placeholder, both reproduced verbatim. The current
-    # placeholder is the post-fix value — it stays (this is also what
-    # neutralisation rewrites to, so the rewrite does not retrigger the filter).
-    hazards = {_INTERRUPT_SCAFFOLD_MARKER, _LEGACY_INTERRUPTED_PLACEHOLDER}
+    # Leave both structural labels alone: preserve cached history and never reprocess our own output.
+    hazards = {_LEGACY_INTERRUPT_SCAFFOLD, _LEGACY_INTERRUPTED_PLACEHOLDER}
     neutralised = 0
     out: list[dict[str, Any]] = []
     for m in seq:
@@ -170,7 +162,7 @@ def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict
             m.get("display_kind") == "hidden" and m.get("role") == "assistant"
             and any(isinstance(m.get(k), str) and m[k].strip() in hazards for k in ("content", "api_content"))
         ):
-            m = {**m, "content": "", "api_content": _INTERRUPTED_PLACEHOLDER}
+            m = {**m, "content": "", "api_content": interrupted_placeholder()}
             neutralised += 1
         out.append(m)
     return (out if neutralised else seq), neutralised
@@ -415,12 +407,13 @@ def begin_iteration(
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
         # A steer accepted while a tool result is still the tail lands there first; once the
-        # correction rows follow, the tail is no longer a tool result and an insert would bury it.
+        # redirect rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
+            from tools.notice_text import render_notice
             original_user_message = (
-                f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
+                f"{original_user_message}\n\n{render_notice('redirect.turn_tail', text=_redirect_text)}"
             )
         from agent.interrupt_control import (
             detach_undispatched_steer_rows,

@@ -83,6 +83,6 @@ class TurnRetryState:
     # A fallback activation (incl. content-filter stream stalls) rolled partial content
     # off ``messages``; re-issue the call against the new provider.
     restart_with_rebuilt_messages: bool = False
-    # A user correction cancelled the in-flight request: append a role-safe checkpoint +
+    # A redirect cancelled the in-flight request: append a role-safe checkpoint +
     # user message, rebuild the payload, and retry the same logical iteration.
     restart_with_redirected_messages: bool = False

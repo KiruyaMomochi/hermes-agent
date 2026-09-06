@@ -75,6 +75,8 @@ export interface FailedTurnRetry {
 export type ChatMessage = {
   id: string
   role: SessionMessage['role']
+  /** A typed user row (e.g. a steer) can quote a reserved notice verbatim. */
+  displayKind?: SessionMessage['display_kind']
   parts: ChatMessagePart[]
   /** Display-only report projection; never replaces stored/model-facing content. */
   scheduledReport?: ScheduledReportContent

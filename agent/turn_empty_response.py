@@ -273,9 +273,7 @@ def recover_empty_response(
     preflight_compression_blocked: bool,
 ) -> EmptyResponseVerdict:
     """Recover without storing failed reasoning or synthetic conversation turns."""
-    from agent.conversation_loop import (
-        _CODEX_INCOMPLETE_NUDGE, _EMPTY_TOOL_RESPONSE_NUDGE,
-    )
+    from tools.notice_text import notice_text
 
     _turn_exit_reason = turn_exit_reason
     _preflight_compression_blocked = preflight_compression_blocked
@@ -330,7 +328,7 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         logger.info("Empty response after tool calls — nudging model " "to continue processing")
         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
-        agent._empty_response_retry_hint = _EMPTY_TOOL_RESPONSE_NUDGE
+        agent._empty_response_retry_hint = notice_text("retry.empty_tool_response")
         final_response = None
         return _verdict("continue")
 
@@ -351,7 +349,7 @@ def recover_empty_response(
         agent._buffer_diagnostic_status(
             f"↻ Thinking-only response — requesting completion ({agent._thinking_prefill_retries}/2)"
         )
-        agent._empty_response_retry_hint = _CODEX_INCOMPLETE_NUDGE
+        agent._empty_response_retry_hint = notice_text("retry.codex_incomplete")
         final_response = None
         return _verdict("continue")
 

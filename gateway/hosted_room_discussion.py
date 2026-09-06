@@ -615,6 +615,11 @@ def _format_message(event: _ValidatedEvent) -> str:
     # Scheduled output is agent-written too (often a summary of fetched content), so it gets the same
     # control-frame relabel as a member reply; only the human's own lines stay verbatim.
     text = _MEMBER_CONTROL_FRAME_RE.sub(_MEMBER_CONTROL_FRAME_RELABEL, event.payload["text"])
+    from tools.notice_text import configured_control_frames
+    if frames := configured_control_frames():
+        # Break even a non-bracketed delimiter without treating user YAML as regex syntax.
+        text = re.sub("|".join(map(re.escape, frames)), lambda m: m[0][:1] + "[member-quoted] " + m[0][1:],
+                      text, flags=re.IGNORECASE)
     if event.kind == "message.user":
         return f'Scheduled job "{job}" (automated post, not the user): {text}'
     return f"@{event.member_handle}: {text}"

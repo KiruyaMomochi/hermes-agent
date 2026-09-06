@@ -11,6 +11,7 @@ import { parseErrorSurface } from '@/lib/error-surface'
 import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
 import { splitFencedCode } from '@/lib/markdown-preprocess'
 import { liftMediaHints } from '@/lib/media-attachments'
+import { isSystemNoticeText, withoutMergedNotices } from '@/lib/system-notices'
 import { isTodoToolName } from '@/lib/todos'
 import { parseReplyTo } from '@/store/reply-target'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
@@ -248,7 +249,11 @@ function transcriptContent(
     return null
   }
 
-  return role === 'user' && LEGACY_HEARTBEAT_ROW_RE.test(content.trim()) ? null : content
+  if (role === 'user' && LEGACY_HEARTBEAT_ROW_RE.test(content.trim())) {
+    return null
+  }
+
+  return role === 'user' && !displayKind ? withoutMergedNotices(content) : content
 }
 
 /**
@@ -734,7 +739,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const drawnRow = (bubble: ChatMessage) => {
     if (bubble.role === 'assistant') {
       wentOn(bubble)
-    } else {
+    } else if (!bubble.hidden) {
       stoppedBubble = null
       hiddenTurn = false
     }
@@ -1016,6 +1021,12 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         foldedId ?? storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
       parts,
+      // Older backends may send an untyped marker. Keep its position for live-turn
+      // reconciliation, but never paint it or count it as a visible user prompt.
+      ...(displayRole === 'user' && message.display_kind ? { displayKind: message.display_kind } : {}),
+      ...(displayRole === 'user' && !message.display_kind && isSystemNoticeText(rawDisplayContent ?? '')
+        ? { hidden: true }
+        : {}),
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),
       ...asyncResultField(message, content),
       ...legacyNoticeField(message, content),

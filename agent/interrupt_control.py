@@ -26,6 +26,34 @@ USER_INTERRUPT_REASONS = frozenset({_REASON_HARD_STOP, _REASON_NEW_MESSAGE, _REA
 _REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
 
 
+def format_redirect_partial(visible: str) -> str:
+    """Format the visible partial assistant text before an active-turn redirect."""
+    from tools.notice_text import render_notice
+    return render_notice("redirect.partial", visible=visible)
+
+
+def format_redirect(text: str, *, checkpoint: str = "") -> str:
+    """Only the provider replay carries a checkpoint; the turn's request keeps just the user text."""
+    from tools.notice_text import render_notice
+    return render_notice(
+        "redirect.active_turn",
+        text=text,
+        checkpoint=checkpoint,
+        checkpoint_block=f"{checkpoint}\n\n" if checkpoint else "",
+        checkpoint_sep=f"\n\n{checkpoint}" if checkpoint else "",
+    )
+
+
+def append_redirect_followup(previous: str, text: str) -> str:
+    from tools.notice_text import render_notice
+    return f"{previous}\n\n{render_notice('redirect.followup', text=text)}"
+
+
+def append_after_interrupt_followup(previous: str, text: str) -> str:
+    from tools.notice_text import render_notice
+    return f"{previous}\n\n{render_notice('redirect.after_interrupt', text=text)}"
+
+
 def _interrupt_reason(agent) -> Optional[str]:
     return getattr(agent, "_tool_interrupt_reason", None)
 
@@ -201,7 +229,12 @@ def begin_turn_steering(agent) -> None:
 
 
 def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
-    return "\n\n[Additional user correction]\n".join(part.text for part in parts) or None
+    if not parts:
+        return None
+    text = parts[0].text
+    for part in parts[1:]:
+        text = append_redirect_followup(text, part.text)
+    return text
 
 
 def _steer_fates(agent) -> dict:
@@ -679,8 +712,8 @@ class InterruptControlMixin:
     def redirect(self, text: str, *, ticket=None, voice: Optional[str] = None,
                  submission: Optional[str] = None) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
-        request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
-        correction is appended as a real user message, the loop retries); during tool execution it degrades
+        request is cancelled (completed messages kept, visible partial reply checkpointed, new user
+        message appended, loop retried); during tool execution it degrades
         to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text."""
         if not text or not text.strip():
             return False

@@ -37,6 +37,7 @@ class EngineOwner(Protocol):
     api_mode: str
     base_url: str
     quiet_mode: bool
+    side_agent: bool
     session_id: str | None
     platform: str | None
     context_compressor: object
@@ -86,7 +87,7 @@ def build_stock_compressor(
         proactive_prune_min_result_chars=cs.proactive_prune_min_chars,
         proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
         min_tail_user_messages=cs.min_tail_users,
-        tail_mode=cs.tail_mode, custom_providers=custom_providers,
+        tail_mode=cs.tail_mode, custom_providers=custom_providers, side_agent=agent.side_agent,
     )
 
 

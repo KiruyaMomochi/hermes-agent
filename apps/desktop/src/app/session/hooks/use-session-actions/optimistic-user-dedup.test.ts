@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { graftRefreshedTailOntoBackfill, mergeOlderTranscriptPage } from '@/app/chat/transcript-backfill'
 import { type ChatMessage, type ChatMessagePart, textPart, toChatMessages } from '@/lib/chat-messages'
 
-import { bindAcceptedCorrection } from './optimistic-user-dedup'
+import { bindAcceptedCorrection, isGatewaySystemMarker, latestPromptRunOf } from './optimistic-user-dedup'
 import { overlayConcurrentMessageChanges, preserveLocalPendingTurnMessages, reconcileDurableHistory } from './utils'
 
 const SUB = '11111111-2222-4333-8444-555555555555'
@@ -163,4 +163,22 @@ describe('a message sent mid-turn and its stored row', () => {
     // Neither the bubble nor the streamed copy of the stored answer stays behind.
     expect(grafted.filter(message => message.rowId === undefined)).toEqual([])
   })
+})
+
+it('skips legacy and HUD markers without dropping a steer or redirect from the latest prompt run', () => {
+  const messages = toChatMessages([
+    { role: 'user', content: 'first question' },
+    { role: 'user', content: '[System: legacy notice]' },
+    { role: 'user', content: '[Steer // mid-turn user message]\nhello\n[/Steer]' },
+    { role: 'user', content: '[SYSTEM NOTICE — budget warning]' },
+    { role: 'user', content: '[Redirect // follow-up]\nhello\n[/Redirect]' },
+    { role: 'user', content: '[Retry // quoted by user]', display_kind: 'steer' },
+    { role: 'user', content: '  [Model // active model changed to example]' }
+  ])
+
+  expect(latestPromptRunOf(messages)).toEqual({
+    latestPromptIndex: 5,
+    latestPromptRun: [messages[0], messages[2], messages[4], messages[5]]
+  })
+  expect(isGatewaySystemMarker({ ...messages[6], role: 'assistant' })).toBe(false)
 })

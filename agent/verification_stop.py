@@ -181,11 +181,14 @@ def build_verify_on_stop_nudge(
     status, facts = snapshot
     if str(status.get("status") or "unverified") == "passed":
         return None
+    from tools.notice_text import notice_text, render_notice
     unattributed = last_unattributed_run(
         session_id=status.get("session_id"), root=status.get("root"),
         since=(status.get("evidence") or {}).get("created_at"))
-    run_warning = _UNATTRIBUTED_RUN_WARNING.format(
-        command=elide(unattributed, _MAX_UNATTRIBUTED_COMMAND_CHARS)) if unattributed else ""
+    run_warning = render_notice(
+        "verify.unattributed_run_warning",
+        command=elide(unattributed, _MAX_UNATTRIBUTED_COMMAND_CHARS),
+    ) if unattributed else ""
     verify_commands = [str(cmd).strip() for cmd in (facts.get("verifyCommands") or []) if str(cmd).strip()]
     has_recipe = _workspace_has_runnable_recipe(facts.get("root"))
 
@@ -199,45 +202,25 @@ def build_verify_on_stop_nudge(
     addendum = f"\n\n{guidance}" if guidance else ""
 
     if verify_commands:
-        command_instruction = (
-            "Run the relevant verification command now ("
-            + ", ".join(f"`{cmd}`" for cmd in verify_commands[:3])
-            + (", ..." if len(verify_commands) > 3 else "")
-            + "), read any failure, repair the code, and summarize what passed."
+        commands_str = ", ".join(f"`{cmd}`" for cmd in verify_commands[:3]) + (
+            ", ..." if len(verify_commands) > 3 else ""
         )
+        command_instruction = render_notice("verify.cmd_with_commands", commands=commands_str)
         if has_recipe:
-            command_instruction += (
-                " For a full check including a runtime boot (build + test + "
-                "start + readiness), prefer `hermes verify --json` — a passing "
-                "run records verification evidence for this workspace."
-            )
+            command_instruction += notice_text("verify.cmd_recipe_addon")
     elif has_recipe:
-        command_instruction = (
-            "No canonical test/lint/build command was detected, but the "
-            "project has a runnable verification recipe. Run `hermes verify "
-            "--json` (detect -> build -> test -> boot -> readiness poll); a "
-            "passing run records verification evidence for this workspace. "
-            "Read any failure, repair the code, and summarize what passed."
-        )
+        command_instruction = notice_text("verify.cmd_recipe_only")
     else:
         temp_dir = os.path.realpath(tempfile.gettempdir())
-        command_instruction = (
-            "No canonical test/lint/build command was detected. Create a focused "
-            f"temporary verification script under `{temp_dir}` using an OS-safe "
-            "`tempfile` path with a `hermes-verify-` filename prefix, run it "
-            "against the changed behavior, clean it up when possible, and "
-            "summarize it explicitly as ad-hoc verification rather than suite "
-            "green."
-        )
+        command_instruction = render_notice("verify.cmd_adhoc", temp_dir=temp_dir)
 
-    return (
-        "[System: You edited code in this turn, but the workspace does not have "
-        "fresh passing verification evidence yet.\n\n"
-        f"Verification status: {_status_detail(status)}\n\n"
-        f"Changed paths:\n{_format_changed_paths(paths)}\n\n"
-        f"{command_instruction}{run_warning} If verification is not possible, "
-        "explain the concrete blocker instead of claiming the work is fully verified."
-        f"{addendum}]"
+    return render_notice(
+        "verify.stop_nudge",
+        status_detail=_status_detail(status),
+        changed_paths=_format_changed_paths(paths),
+        command_instruction=command_instruction,
+        run_warning=run_warning,
+        addendum=addendum,
     )
 
 

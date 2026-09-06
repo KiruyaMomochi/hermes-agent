@@ -532,13 +532,35 @@ def _on_turn_start(**kwargs: Any) -> None:
             del _streaks[key]
 
 
+_HUD_GATEWAY_NOTE_PREFIXES = (
+    "[Gateway // previous turn was interrupted]",
+    "[Gateway // pending tool outputs from an interrupted turn]",
+)
+
+
+def _gateway_note_prefixes() -> tuple[str, ...]:
+    from tools.notice_text import configured_system_notice_prefixes
+    configured = configured_system_notice_prefixes("gateway.resume_recovery", "gateway.pending_tool_outputs")
+    return (*_HUD_GATEWAY_NOTE_PREFIXES, *configured)
+
+
 def _turn_text(text: str) -> str:
     """A turn's input without a gateway's rendered message timestamp and the ``[System note: ...]``
-    Hermes puts ahead of a message (the gateway's restart and auto-continue notes)."""
-    text = strip_leading_message_timestamps(text)[0].strip()
-    while (note := re.match(r"\[System note:[^\]]*\]", text, re.IGNORECASE)) is not None:
-        text = text[note.end():].strip()
-    return text
+    or configured recovery note Hermes puts ahead of a message."""
+    from session_rules.turns import _LEGACY_GATEWAY_INTERRUPT
+    prefixes = _gateway_note_prefixes()
+    while text:
+        stripped = strip_leading_message_timestamps(text)[0].strip()
+        if prefixes and stripped.startswith(prefixes):
+            text = stripped.partition("\n\n")[2].strip()
+        elif stripped.startswith(_LEGACY_GATEWAY_INTERRUPT):
+            # The stock recovery frame can contain JSON arrays and blank lines in its evidence.
+            text = stripped.partition("]\n\n")[2].strip()
+        elif (note := re.match(r"\[System note:[^\]]*\]", stripped, re.IGNORECASE)) is not None:
+            text = stripped[note.end():].strip()
+        else:
+            return stripped
+    return ""
 
 
 def _taken_by_loop_tick(session_id: str, text: str) -> bool:
@@ -571,13 +593,15 @@ def _from_the_user(text: str) -> bool:
     /goal). Text is all this hook sees, so a producer that sends plain text as the user (a plugin's
     ``inject_message``) counts as the user."""
     from agent.prompt_builder import CONTROL_FRAME_OPENERS  # ~120 ms a process with no async_rewake hook never needs
+    from tools.notice_text import configured_control_frames
     if skills_loaded_by_scaffold(text):
         return True
     control_frame = r"\[(?:" + "|".join(opener.replace("]", r"\]") for opener in CONTROL_FRAME_OPENERS) + ")"
     recurring = tuple(t.split("{", 1)[0] for t in (HEARTBEAT_PROMPT_TEMPLATE, WAKEUP_PROMPT_TEMPLATE,
                                                    CONTINUATION_PROMPT_TEMPLATE))
     return bool(text) and not (is_user_role_scaffolding({"role": "user", "content": text})
-                               or re.match(control_frame, text, re.IGNORECASE) or text.startswith(recurring))
+                               or re.match(control_frame, text, re.IGNORECASE)
+                               or text.startswith(recurring + configured_control_frames()))
 
 
 def _on_turn_end(**kwargs: Any) -> None:

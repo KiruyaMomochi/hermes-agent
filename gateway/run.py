@@ -50,6 +50,7 @@ from hermes_cli.terminal_env import apply_terminal_env
 from gateway.run_common import _csv_or_list_to_set
 from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
+from session_rules.turns import AUTO_CONTINUE_NOTE_PREFIX, _HUD_AUTO_CONTINUE_PREFIX, _LEGACY_GATEWAY_INTERRUPT
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import drain_workers
 
@@ -1038,36 +1039,34 @@ def build_resume_recovery_note(reason: Optional[str], message: str = "", *, inte
     that). A tool call with no recorded result has an unknown effect: inspect state, never blindly redo it.
     ``history`` and ``shown`` (the replay, default ``history``) decide which calls are named; who can be asked is ``interactive``, never message text.
     """
+    from tools.notice_text import NOTICE_TEMPLATES, notice_text, render_notice
     reason_phrase = (
         "a gateway restart" if reason == "restart_timeout"
         else "a gateway shutdown" if reason == "shutdown_timeout" else "a gateway interruption")
     if message:
-        resume_guidance = (
-            "The user's NEW message below comes first. If it asks to continue, or steers or corrects the "
-            "interrupted task, carry on with that task from the preserved conversation history. If it cancels "
-            "the task or asks about something else, follow the new message instead and do not resume the "
-            "old task unasked.")
+        resume_guidance = notice_text("gateway.resume_guidance_message")
     elif interactive:
-        resume_guidance = (
-            "Review the conversation history and CONTINUE the interrupted task, answering the latest unanswered "
-            "user request to completion. You may briefly mention that the session was restored, but do not stop "
-            "at a restore-only acknowledgement or ask a generic question about what to do next.")
+        resume_guidance = notice_text("gateway.resume_guidance_interactive")
     else:
-        resume_guidance = (
-            "No user is present on this non-interactive platform, so do NOT emit a 'session restored' "
-            "acknowledgement or ask questions. Review the conversation history and CONTINUE the interrupted "
-            "task to completion.")
-    unverifiable = ("stop and ask the user one specific question about that step." if interactive
-                    else "do not retry it; report that step as unverified.")
-    tail_guidance = (
-        "Do NOT re-run tool calls whose results already appear in the history — resume from the first step that "
-        "has no recorded result. A tool call with no recorded result has an UNKNOWN effect: inspect current state "
-        "before retrying it. If the effect cannot be verified and retrying could duplicate an external or "
-        f"irreversible action, {unverifiable}")
-    return (f"[System note: The previous turn was interrupted by {reason_phrase}; the gateway is now back online. "
-            f"Any restart/shutdown command in the history has already run — do NOT re-execute or verify it. "
-            f"{resume_guidance} {tail_guidance}{unanswered_tool_calls_record(history, shown)}]"
-            + (f"\n\n{message}" if message else ""))
+        resume_guidance = notice_text("gateway.resume_guidance_noninteractive")
+    unverifiable = (
+        notice_text("gateway.resume_unverifiable_ask") if interactive
+        else notice_text("gateway.resume_unverifiable_skip")
+    )
+    raw_evidence = unanswered_tool_calls_record(history, shown)
+    compact_evidence = re.sub(r"\n{2,}", "\n", raw_evidence)
+    # Configured frames reserve the first blank line for the actual question.
+    stock = notice_text("gateway.resume_recovery") == NOTICE_TEMPLATES["gateway.resume_recovery"]
+    note = render_notice(
+        "gateway.resume_recovery",
+        reason_phrase=reason_phrase,
+        resume_guidance=resume_guidance,
+        unverifiable=unverifiable,
+        evidence=raw_evidence if stock else compact_evidence,
+        compact_evidence=compact_evidence,
+    )
+    trailing = message if (message.strip() if not note.endswith("]") else message) else ""
+    return note + (f"\n\n{trailing}" if trailing else "")
 
 
 def _prepare_resume_pending_message(reason: Optional[str], message: Optional[str], *, interactive: bool = True,
@@ -1434,25 +1433,42 @@ from agent.replay_cleanup import canonicalize_replay_history
 
 _AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn"
 _AUTO_CONTINUE_FALLBACK_PREFIX = "[System note: A new message"
+_HUD_AUTO_CONTINUE_FALLBACK_PREFIX = "[Gateway // pending tool outputs from an interrupted turn]"
 
 
-def _is_auto_continue_noise(content: Any) -> bool:
-    """Return True if this user-message content is a gateway-injected auto-continue note (never replay it)."""
-    return isinstance(content, str) and content.startswith(
-        (_AUTO_CONTINUE_NOTE_PREFIX, _AUTO_CONTINUE_FALLBACK_PREFIX))
+def _auto_continue_fallback_note() -> str:
+    from tools.notice_text import notice_text
+    return notice_text("gateway.pending_tool_outputs")
 
 
 def _strip_auto_continue_noise(content: Any) -> Any:
     """Strip leading persisted auto-continue notes from user text; the trailing real question is preserved."""
-    if not _is_auto_continue_noise(content):
+    if not isinstance(content, str):
         return content
-    text = str(content)
-    while _is_auto_continue_noise(text):
-        end = text.find("]")
-        if end < 0:
-            return ""
-        text = text[end + 1 :].lstrip()
+    from tools.notice_text import configured_system_notice_prefixes
+    hud_prefixes = (
+        _HUD_AUTO_CONTINUE_PREFIX,
+        _HUD_AUTO_CONTINUE_FALLBACK_PREFIX,
+        *configured_system_notice_prefixes("gateway."),
+    )
+    text = content
+    while text:
+        if text.lstrip().startswith(hud_prefixes):
+            # Blank-line-delimited HUD recovery note: the bracket only closes the header.
+            text = text.lstrip().partition("\n\n")[2]
+        elif text.startswith(_LEGACY_GATEWAY_INTERRUPT):
+            # This variant wraps the entire evidence record, including JSON arrays, in brackets.
+            _, sep, rest = text.partition("]\n\n")
+            text = rest if sep else ("" if text.endswith("]") else text.partition("]")[2].lstrip())
+        elif text.startswith((_AUTO_CONTINUE_NOTE_PREFIX, _AUTO_CONTINUE_FALLBACK_PREFIX)):
+            end = text.find("]")
+            if end < 0:
+                return ""
+            text = text[end + 1:].lstrip()
+        else:
+            break
     return text
+
 
 def _home_target_env_var(platform_name: str) -> str:
     """Home-target env var: the plugin's ``cron_deliver_env_var``, then
@@ -2826,13 +2842,13 @@ def _format_gateway_process_notification(evt: dict) -> str | None:
         return f"[IMPORTANT: {evt.get('message', '')}]"
 
     if evt_type == "watch_match":
+        from tools.notice_text import notice_text
         _pat = evt.get("pattern", "?")
         _out = evt.get("output", "")
         _sup = evt.get("suppressed", 0)
         text = (
-            f"[IMPORTANT: Background process {_sid} matched "
-            f"watch pattern \"{_pat}\".\n"
-            f"Command: {_cmd}\nMatched output:\n{_out}")
+            notice_text("process.watch_header").format(session_id=_sid, pattern=_pat)
+            + f"Command: {_cmd}\nMatched output:\n{_out}")
         if _sup:
             text += f"\n({_sup} earlier matches were suppressed by rate limit)"
         text += "]"

@@ -1234,7 +1234,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     the ``TYPED_ASK`` stamp; an older row without one has only the memory fence stripped."""
     from agent.context_compressor import user_originated_turn_view
     from agent.conversation_compression_scaffolding import is_user_role_scaffolding, without_merged_todo_snapshot
-    from agent.prompt_builder import STEER_MARKER_OPEN
+    from session_rules.turns import steer_marker_leads
     from gateway.message_timestamps import strip_leading_message_timestamps
 
     for message in reversed(conversation_history or []):
@@ -1247,7 +1247,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
             if isinstance(prefix := message.get(MERGED_TURN_PREFIX), str):
                 message[MERGED_TURN_PREFIX] = strip_leading_message_timestamps(prefix)[0].lstrip()
         message = without_merged_todo_snapshot(message)
-        if flatten_message_text(message.get("content")).lstrip().startswith(STEER_MARKER_OPEN):
+        if flatten_message_text(message.get("content")).lstrip().startswith(steer_marker_leads()):
             continue
         if not is_user_role_scaffolding(message) and (live_view := user_originated_turn_view(message)) is not None:
             ask = typed_ask_text(message)

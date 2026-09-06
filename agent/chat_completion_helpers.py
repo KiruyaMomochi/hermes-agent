@@ -1737,19 +1737,24 @@ def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:
     """Rewrite the cached prompt's ``Model:``/``Provider:`` lines after a provider switch.
 
     Not persisted: the stored row keeps the primary's labels so a restored primary replays a
-    byte-identical prompt (prefix cache intact). Only the LAST occurrence of each line is touched —
-    earlier matches may be user content (memory snapshots, context files)."""
+    byte-identical prompt (prefix cache intact). Only the identity trailer is touched — the same
+    paragraph ``surface_switch.identity_line_value`` reads — and the line keeps the label it was
+    rendered with (configured or built-in); earlier prose and the runtime block are never edited."""
     sp = getattr(agent, "_cached_system_prompt", None)
     if not isinstance(sp, str) or not sp:
         return
+    from agent.surface_switch import match_prompt_label, trailer_bounds
+    start, end = trailer_bounds(sp)
+    lines = sp[start:end].split("\n")
     for label, value in (("Model", model), ("Provider", provider)):
         if not value:
             continue
-        matches = list(re.finditer(rf"(?m)^{label}: .*$", sp))
-        if matches:
-            last = matches[-1]
-            sp = f"{sp[:last.start()]}{label}: {value}{sp[last.end():]}"
-    agent._cached_system_prompt = sp
+        for idx in range(len(lines) - 1, -1, -1):
+            if found := match_prompt_label(lines[idx], label):
+                lines[idx] = f"{found[0]} {value}"
+                break
+    trailer = "\n".join(lines)
+    agent._cached_system_prompt = f"{sp[:start]}{trailer}{sp[end:]}"
 
 
 def _fallback_entry_key(fb: dict) -> tuple[str, str, str]:

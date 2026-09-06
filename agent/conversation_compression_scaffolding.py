@@ -15,16 +15,8 @@ from typing import Any
 from agent.message_metadata import MERGED_TURN_PREFIX
 from gateway.message_timestamps import strip_leading_message_timestamps
 from session_rules.timestamps import strip_leading_timestamp_prefixes
-from session_rules.turns import HOOK_WAKE_PREFIX, user_row_provenance
+from session_rules.turns import HOOK_WAKE_PREFIX, is_runtime_scaffolding, without_merged_notices, user_row_provenance
 from tools.todo_tool import TODO_INJECTION_FOOTER, TODO_INJECTION_HEADER
-
-_SYNTHETIC_USER_PREFIXES = (
-    "[System: Your previous response was truncated", "[System: The previous response was cut off",
-    "[System: Your previous tool call",
-    "[IMPORTANT: Background process ",
-    HOOK_WAKE_PREFIX,
-)
-
 
 def _message_text(message: Any) -> str:
     content = message.get("content") if isinstance(message, dict) else None
@@ -57,8 +49,11 @@ def is_user_role_scaffolding(message: dict) -> bool:
         return False
     if has_scaffolding_flag(message):
         return True
-    text = strip_leading_timestamp_prefixes(verdict.human_text.lstrip()).strip()
-    return text.startswith(_SYNTHETIC_USER_PREFIXES) or _TODO_HEADER_LINE.match(text) is not None
+    text = without_merged_notices(strip_leading_timestamp_prefixes(verdict.human_text.lstrip()).strip())
+    return (is_runtime_scaffolding(text) or text.startswith((
+        "[System: Your previous response was truncated", "[System: The previous response was cut off",
+        "[System: Your previous tool call", "[IMPORTANT: Background process ",
+    )) or _TODO_HEADER_LINE.match(text) is not None)
 
 
 # A footer closes the block only on a line of its own, and ``close_todo_snapshot`` indents any such

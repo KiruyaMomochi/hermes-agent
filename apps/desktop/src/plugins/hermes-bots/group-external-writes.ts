@@ -27,6 +27,8 @@
  *    the old length) starts the next slice mid-exchange.
  */
 
+import { isSystemNoticeText } from '@hermes/plugin-sdk'
+
 import { $groupChats, appendGroupChatEntry, updateGroupChat } from './group-chat'
 import type { GroupChatRoom } from './group-chat'
 import { groupMemberKey, groupSessionKey, groupSessionMemberKey, groupSessionThread } from './group-membership'
@@ -56,14 +58,9 @@ export function groupTranscriptRowText(row: GroupTranscriptRow): string {
   return String(text).trim()
 }
 
-/** Openers of the user-role rows the agent loop, compressor, cron and
- *  delegation plumbing inject into a transcript. Mirrors
- *  `agent/context_compressor.py::_SYNTHETIC_USER_ROW_PREFIXES` — keep the two
- *  lists in step. `session.resume` already drops `[System:` and
- *  `display_kind: hidden` rows and projects compaction carriers, so most of
- *  these only matter for rows persisted before the gateway typed them. */
-export const SYNTHETIC_USER_ROW_PREFIXES = [
-  '[System:',
+/** Alongside isSystemNoticeText, mirror the compressor's _SYNTHETIC_USER_ROW_PREFIXES.
+ *  Steers are real user words, but not separate external exchanges to repost into the room. */
+const SYNTHETIC_USER_ROW_PREFIXES = [
   '[CONTEXT',
   '[PRIOR CONTEXT',
   '[IMPORTANT: Background',
@@ -71,7 +68,8 @@ export const SYNTHETIC_USER_ROW_PREFIXES = [
   '[Your active task list',
   '[Planning state preserved',
   '[ASYNC DELEGATION',
-  '[OUT-OF-BAND',
+  '[Steer // ',
+  '[OUT-OF-BAND USER MESSAGE',
   'Cronjob Response:'
 ]
 
@@ -84,16 +82,14 @@ export function failedTurnBoundaryRow(row: GroupTranscriptRow): boolean {
   return row.role === 'assistant' && row.display_kind === 'failed_turn'
 }
 
-/** A user row that carries no user words: typed scaffolding (auto-continue
- *  notes, steer markers, model-switch notices — anything but a skill
- *  invocation, which is the user's own `/command`) or an untyped row opening
- *  with one of the canonical prefixes. */
+/** A user row that does not start an external exchange: notices, a steer within
+ *  the current turn, or a legacy scaffold. A skill invocation is a user's `/command`. */
 export function syntheticGroupUserRow(row: GroupTranscriptRow, text = groupTranscriptRowText(row)): boolean {
-  if (row.display_kind && row.display_kind !== 'skill_invocation') {
-    return true
+  if (row.display_kind) {
+    return row.display_kind !== 'skill_invocation'
   }
 
-  return SYNTHETIC_USER_ROW_PREFIXES.some(prefix => text.startsWith(prefix))
+  return isSystemNoticeText(text) || SYNTHETIC_USER_ROW_PREFIXES.some(prefix => text.startsWith(prefix))
 }
 
 /** The rows in `rows` the room engine did not write itself. A user row that

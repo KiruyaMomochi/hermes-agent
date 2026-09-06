@@ -50,6 +50,7 @@ list_router = APIRouter()
 search_router = APIRouter()
 manage_router = APIRouter()
 
+_config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 _cron_default_profile = late("_cron_default_profile", "hermes_cli.web_server_cron")
 _cron_profile_home = late("_cron_profile_home", "hermes_cli.web_server_cron")
 _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.web_server_sessions")
@@ -914,25 +915,26 @@ def _session_files_dir(profile) -> Path:
 
 
 def _is_untyped_scaffold_notice(message) -> bool:
-    """A ``[System: …]`` role=user row persisted without a ``display_kind``.
-
-    ``[System:`` is a reserved gateway-notice namespace — it must never render as a user
-    bubble (the gateway's own history projection drops these rows outright) — but recovery
-    scaffolding written before typing existed carries no kind. Rows WITH a kind
-    (``model_switch``, …) are timeline entries and keep flowing.
-    """
+    """Keep typed notices for the timeline; untyped scaffolding must never become a user bubble."""
+    from session_rules.turns import is_system_notice_text
     if not isinstance(message, dict) or message.get("role") != "user" or message.get("display_kind"):
         return False
-    content = message.get("content")
-    return isinstance(content, str) and content.lstrip().startswith("[System:")
+    content = message.get("display_content", message.get("content"))
+    return isinstance(content, str) and is_system_notice_text(content)
 
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:
+    from agent.history_commentary import _owning_home
+    with _owning_home(home):
+        return _project_history(messages, home=home, inline_images=inline_images)
+
+
+def _project_history(messages: list, *, home, inline_images: bool) -> list:
     """Replace compaction summaries with their display-only projection and hide untyped
     gateway-scaffold notices.
 
     Recovery scaffolding (e.g. the stream-timeout nudge appended when a tool call's stream
-    is cut) persists as a ``[System: …]`` ``role=user`` row with no ``display_kind``. This
+    is cut) persists as a ``role=user`` row with no ``display_kind``. This
     projection feeds the Desktop's transcript prefetch, which addresses VISIBLE user rows by
     durable row id — and the gateway truncation resolver refuses scaffold rows fail-closed,
     so a shipped scaffold row can never resolve as a rewind/regenerate target and dead-ends
@@ -941,7 +943,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     """
     from agent.compaction_display import project_compaction_message_for_display
     from session_rules.turns import (
-        is_compaction_summary_message, is_compression_continuation_marker, steer_display_text, withheld_prompt_text,
+        is_auto_continue_note, is_compaction_summary_message, is_compression_continuation_marker,
+        steer_display_text, withheld_prompt_text, without_merged_notices,
     )
     from agent.history_commentary import project_history_commentary
     from agent.prompt_builder import STEER_DISPLAY_KIND
@@ -971,6 +974,12 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             message.get("role"), message.get("content"))
         if failed_turn:
             message = {**message, "display_kind": failed_turn}
+        if message.get("role") == "user" and not message.get("display_kind") and isinstance(message.get("content"), str):
+            text = without_merged_notices(message["content"])
+            if is_auto_continue_note(text):
+                message = {**message, "display_kind": "auto_continue"}
+            elif text != message["content"]:
+                message = {**message, "display_content": text}
         if _is_untyped_scaffold_notice(message) or is_compression_continuation_marker(message):
             projected = message.copy()
             projected["display_kind"] = "hidden"
@@ -1171,7 +1180,8 @@ async def get_session_timeline(
 
     def _read(store):
         sid, read_sid = _timeline_session_id(store, session_id, owner)
-        timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
+        with _config_profile_scope(profile):
+            timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
         return {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
                             for e in timeline.entries],
@@ -1193,8 +1203,9 @@ async def get_session_messages_around(
 
     def _read(store):
         sid, read_sid = _timeline_session_id(store, session_id, owner)
-        page = store.messages.read_prompt_page(
-            read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
+        with _config_profile_scope(profile):
+            page = store.messages.read_prompt_page(
+                read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
         return {"session_id": sid, "profile": owner,

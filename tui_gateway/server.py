@@ -42,7 +42,7 @@ from agent.replay_cleanup import canonicalize_replay_history
 from agent.reasoning_effort import session_effort_wire
 from agent.voice_turn_route import session_runtime_view
 from agent.compaction_display import project_compaction_message_for_display
-from session_rules.turns import describe_skill_invocation, stamp_message_uid
+from session_rules.turns import MODEL_SWITCH_PREFIXES, describe_skill_invocation, stamp_message_uid
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from tui_gateway import git_probe, stream_segments, user_device_sidecar  # user_device_sidecar: for the method modules
 from tui_gateway.contracts import approval_answer as _approval_contract  # also read by methods_prompt
@@ -1141,15 +1141,22 @@ def _persist_live_session_system_prompt(session: dict | None) -> None:
 # Stable leading text of the model-switch marker (builder + dedup); only the newest marker is meaningful.
 # Only the newest marker is meaningful (it names the *currently* active model); older ones are stale and
 # would otherwise be re-sent to the provider on every turn (#65891).
-_MODEL_SWITCH_MARKER_PREFIX = "[System: The active model for this chat has changed to "
+_MODEL_SWITCH_MARKER_PREFIX, _HUD_MODEL_SWITCH_MARKER_PREFIX = MODEL_SWITCH_PREFIXES
+
+
+def _model_switch_prefixes() -> tuple[str, ...]:
+    from tools.notice_text import notice_prefixes
+    return (*MODEL_SWITCH_PREFIXES, *notice_prefixes("model"))
 
 
 def _is_model_switch_marker(entry: Any) -> bool:
-    """Whether a history entry is a (self-replacing) model-switch marker."""
-    if not isinstance(entry, dict):
+    """A standalone switch, not a prompt joined to one by alternation repair."""
+    if not isinstance(entry, dict) or entry.get("role") not in {"user", "system"}:
         return False
     content = entry.get("content")
-    return isinstance(content, str) and content.startswith(_MODEL_SWITCH_MARKER_PREFIX)
+    prefixes = _model_switch_prefixes()
+    return (isinstance(content, str) and content.startswith(prefixes)
+            and all(part.startswith(prefixes) for part in content.split("\n\n")))
 
 
 def _is_pivot_marker(entry: Any) -> bool:
@@ -1170,12 +1177,10 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     session_key = str(session.get("session_key") or "").strip()
     if not session_key:
         return
+    from tools.notice_text import render_notice
     provider_part = f" via provider {provider}" if provider else ""
-    marker = (
-        f"{_MODEL_SWITCH_MARKER_PREFIX}{model}{provider_part}. From this point forward, use this runtime "
-        "metadata when answering questions about what model/provider is active.]")
-    # A user message, not system: strict OpenAI-compatible providers (vLLM, Qwen) reject non-leading system messages.
-    # See #48338.
+    marker = render_notice("model.switched", model=model, provider_part=provider_part)
+    # Strict OpenAI-compatible providers (vLLM, Qwen) reject non-leading system messages (#48338).
     entry: dict[str, Any] = {"role": "user", "content": marker, "display_kind": "model_switch"}
     with session.get("history_lock") or contextlib.nullcontext():
         history = session.setdefault("history", [])

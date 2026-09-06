@@ -495,12 +495,12 @@ function wireViolations(
 // ─── The oracle ─────────────────────────────────────────────────────────
 
 // A steer that lands at a tool boundary is stored as its own user row, wrapped
-// for the model in the out-of-band marker (agent/prompt_builder.py); the user
+// for the model in a steer frame (session_rules/turns.py); the user
 // sees only their words.
-const STEER_RE = /\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*([\s\S]*?)\s*\[\/OUT-OF-BAND USER MESSAGE\]/
+const STEER_RE = /\[(Steer(?= \/\/ )|OUT-OF-BAND USER MESSAGE)[^[\]\r\n]*\]([\s\S]*?)\[\/\1\]/
 
 function unwrapSteer(content: string): string {
-  return STEER_RE.exec(content)?.[1] ?? content
+  return STEER_RE.exec(content)?.[2].trim() ?? content
 }
 
 // Rows the backend writes itself (hydration.ts NOTICE_DISPLAY_KINDS, plus

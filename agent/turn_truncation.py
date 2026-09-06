@@ -610,7 +610,8 @@ def continue_codex_incomplete(
     whole budget), the next attempt goes out with reasoning off and a doubled output
     cap — the same one-shot overrides the chat-completions length path uses — because
     re-sending the identical budget and effort re-burns the budget identically (#90393)."""
-    from agent.conversation_loop import _CODEX_INCOMPLETE_NUDGE
+    from session_rules.turns import _CODEX_INCOMPLETE_NUDGES
+    from tools.notice_text import notice_text
     from agent.turn_response_check import _codex_finish_reason
 
     agent._codex_incomplete_retries += 1
@@ -689,13 +690,15 @@ def continue_codex_incomplete(
         interim_replayable = interim_has_content or interim_has_codex_reasoning or interim_has_codex_message_items
         if not interim_replayable or n >= 2:
             _last_msg = messages[-1] if messages else None
+            _nudge = notice_text("retry.codex_incomplete")
             if isinstance(_last_msg, dict):
                 _already_nudged = (
-                    _last_msg.get("role") == "user" and _last_msg.get("content") == _CODEX_INCOMPLETE_NUDGE
+                    _last_msg.get("role") == "user"
+                    and _last_msg.get("content") in (*_CODEX_INCOMPLETE_NUDGES, _nudge)
                 )
                 # Alternation guard: the nudge may only follow an assistant row.
                 if not _already_nudged and _last_msg.get("role") == "assistant":
-                    append_message(messages, {"role": "user", "content": _CODEX_INCOMPLETE_NUDGE})
+                    append_message(messages, {"role": "user", "content": _nudge})
         incomplete = _codex_finish_reason(response) == "incomplete"
         if not interim_has_content and incomplete:
             agent._ephemeral_reasoning_off = True

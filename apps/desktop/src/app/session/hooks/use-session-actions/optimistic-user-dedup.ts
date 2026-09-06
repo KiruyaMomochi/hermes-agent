@@ -2,6 +2,7 @@ import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-k
 import { type ChatMessage, chatMessageText, heldSubmissionIds, sameAttachmentTurn } from '@/lib/chat-messages'
 import { withoutPageTruncatedCoveredPrefix } from '@/lib/chat-messages/coverage'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
+import { isSystemNoticeText } from '@/lib/system-notices'
 
 import { conflictingTranscriptIdentity } from './pending-turn-identity'
 
@@ -15,7 +16,7 @@ export function isLiveTailRow(message: ChatMessage): boolean {
 }
 
 export function isGatewaySystemMarker(message: ChatMessage): boolean {
-  return message.role === 'user' && chatMessageText(message).trimStart().startsWith('[System:')
+  return message.role === 'user' && !message.displayKind && isSystemNoticeText(chatMessageText(message))
 }
 
 export function isPromptMessage(message: ChatMessage): boolean {
@@ -50,11 +51,10 @@ export function unstoredLiveRows(messages: ChatMessage[], live: ChatMessage[], t
     .map(row => ({ ...row, id }))
 }
 
-/** Collect the latest turn's contiguous prompt run, excluding `[System:`
- *  gateway notices and skipping live-tail assistant rows. When a committed
- *  assistant reply between `latestPromptIndex` and a later `[System:` marker
- *  predates `turnStartedAt`, that prompt belongs to an earlier completed turn
- *  and the run stays empty. */
+/** Collect the latest turn's contiguous prompt run, skipping system notices
+ *  and live-tail assistant rows. When a committed assistant reply between
+ *  `latestPromptIndex` and a later notice predates `turnStartedAt`, the prompt
+ *  belongs to an earlier completed turn and the run stays empty. */
 export function latestPromptRunOf(
   messages: ChatMessage[],
   turnStartedAt?: unknown

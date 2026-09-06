@@ -24,6 +24,7 @@ from session_rules.turns import flatten_message_text
 logger = logging.getLogger("run_agent")
 
 _NOTE_PREFIX = "[System: The skills available in this conversation changed after its system prompt was built."
+_HUD_NOTE_PREFIX = "[Skills // available skills updated]"
 _ADDED_HEAD = "Now available (load with skill_view(name) when relevant, like the skills listed in the system prompt):"
 _REMOVED_HEAD = "No longer available:"
 _ACCURATE_AGAIN = " The skills listed in the system prompt are accurate again; earlier skill-change notes are superseded."
@@ -33,6 +34,13 @@ _BLOCK_RE = re.compile(r"<available_skills>\n?(.*?)</available_skills>", re.DOTA
 _NAMES_ONLY_RE = re.compile(r"\[names only\]:\s*(.+)$")
 
 _Delta = tuple[frozenset, frozenset]
+
+
+def _note_prefixes() -> tuple[str, ...]:
+    from tools.notice_text import notice_text
+    return tuple(dict.fromkeys(
+        p for p in (notice_text("skills.updated_header"), _NOTE_PREFIX, _HUD_NOTE_PREFIX) if p
+    ))
 
 
 def _row_name(line: str) -> str:
@@ -56,31 +64,38 @@ def index_entries(prompt: Any) -> dict[str, str]:
 
 
 def _render(added: dict[str, str], removed: set[str]) -> str:
+    from tools.notice_text import notice_text
+    header = notice_text("skills.updated_header") or _NOTE_PREFIX
+    closed = not header.lstrip().startswith("[") or header.rstrip().endswith("]")
     if not added and not removed:
-        return f"{_NOTE_PREFIX}{_ACCURATE_AGAIN}]"
-    parts = [_NOTE_PREFIX]
+        accurate = notice_text("skills.accurate_again")
+        sep = " " if closed and accurate and not accurate[0].isspace() else ""
+        return f"{header}{sep}{accurate}" + ("" if closed else "]")
+    parts = [header]
     if added:
         # Rows re-indented to _ROW: a one-skill category's row sits at category depth in the index,
         # and _parse reads names back only from _ROW lines.
         parts += [_ADDED_HEAD, *(_ROW + (added[name].lstrip() or f"- {name}")[2:] for name in sorted(added))]
     if removed:
         parts.append(f"{_REMOVED_HEAD} {', '.join(sorted(removed))}")
-    return "\n".join(parts) + "]"
+    return "\n".join(parts) + ("" if closed else "]")
 
 
-def _parse(note: str) -> _Delta:
-    """Inverse of :func:`_render` for the text that follows ``_NOTE_PREFIX``."""
-    lines = note.split("\n")
+def _parse(note: str, *, header: str = "") -> _Delta:
+    """Read a complete note. Only unclosed headers wrap the trailing row in a closing bracket."""
+    # Another text part can follow the note, so its closing bracket ends a row, not necessarily the text.
+    suffix = "]" if header.lstrip().startswith("[") and not header.rstrip().endswith("]") else ""
+    lines = note.removeprefix(header).split("\n")
     added: set[str] = set()
     if _ADDED_HEAD in lines[1:2]:
         for line in lines[2:]:
             if not line.startswith(_ROW):
                 break
-            added.add(_row_name(line.removesuffix("]")))
+            added.add(_row_name(line.removesuffix(suffix)))
     removed: set[str] = set()
     for line in lines[1:]:
         if line.startswith(_REMOVED_HEAD):
-            tail = line[len(_REMOVED_HEAD):].removesuffix("]")
+            tail = line[len(_REMOVED_HEAD):].removesuffix(suffix)
             removed = {n.strip() for n in tail.split(",") if n.strip()}
             break
     return frozenset(added), frozenset(removed)
@@ -89,13 +104,17 @@ def _parse(note: str) -> _Delta:
 def _announced(conversation_history: Any) -> _Delta:
     """The difference named by the newest skills note anywhere in the transcript: a note far back
     still describes the current state when nothing changed since it was sent."""
+    prefixes = _note_prefixes()
     for msg in reversed(conversation_history or []):
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
-        sidecar = msg.get("api_content")
-        text = (sidecar if isinstance(sidecar, str) else "") + "\n" + flatten_message_text(msg.get("content"))
-        if _NOTE_PREFIX in text:
-            return _parse(text.rsplit(_NOTE_PREFIX, 1)[1])
+        # String turns stamp the note after the ask in api_content; image turns use a text part.
+        for text in (msg.get("api_content"), flatten_message_text(msg.get("content"))):
+            if not isinstance(text, str):
+                continue
+            start, matched = max(((text.rfind(p), p) for p in prefixes), default=(-1, ""))
+            if start >= 0:
+                return _parse(text[start:].partition("\n\n")[0], header=matched)
     return frozenset(), frozenset()
 
 

@@ -347,13 +347,12 @@ def _apply_personality_to_session(
     if not (agent := session.get("agent")):
         return False, None
     agent.ephemeral_system_prompt = new_prompt or None
+    from tools.notice_text import notice_text, render_notice
     marker = (
-        "[System: The user has changed the assistant's personality. "
-        "From this point forward, adopt the following persona and respond "
-        f"accordingly: {new_prompt}]"
+        render_notice("personality.updated", prompt=new_prompt)
         if new_prompt else
-        "[System: The user has cleared the personality overlay. "
-        "From this point forward, respond in your normal default style.]")
+        notice_text("personality.cleared")
+    )
     # Like the model-switch marker: role=user so strict providers accept it mid-conversation,
     # but `display_kind` keeps it out of the `truncate_before_user_ordinal` addressing space
     # (untagged, every rewind would land one turn early and hard-delete the difference).

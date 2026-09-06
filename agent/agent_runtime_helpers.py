@@ -40,7 +40,7 @@ from agent.provider_error_resets import (
     body_reset, metadata_header, set_reset_from_retry_after, set_reset_from_unified_headers, set_reset_from_vendor_headers,
 )
 from agent.retry_utils import reset_delay_from_message, reset_envelope, retry_error_source
-from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, interrupted_placeholder
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
@@ -791,13 +791,13 @@ _UNMERGEABLE = object()
 
 def drop_thinking_only_and_merge_users(
     messages: list[dict[str, Any]], *, drop_codex_reasoning_items: bool = True,
-    drop_nudge_marker: Optional[str] = None,
+    drop_nudge_markers: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Drop thinking-only assistant turns and merge adjacent user messages left behind, on the
     per-call ``api_messages`` copy only (``agent.messages`` is never mutated). Drop-and-merge
     (not stub text) keeps history honest and preserves role alternation.
 
-    ``drop_nudge_marker`` (#67321): user rows equal to the marker — the synthetic Codex
+    ``drop_nudge_markers`` (#67321): user rows equal to a marker — the synthetic Codex
     continuation nudge — are dropped too once the turn has crossed to a non-Codex provider;
     doing it in this pass keeps alternation valid when the nudge sat between dropped
     reasoning-only interims and a tool result rather than next to the user's message.
@@ -811,7 +811,7 @@ def drop_thinking_only_and_merge_users(
     kept = []
     prev_dropped_thinking = False
     for m in messages:
-        if drop_nudge_marker is not None and m.get("role") == "user" and m.get("content") == drop_nudge_marker:
+        if m.get("role") == "user" and m.get("content") in drop_nudge_markers:
             continue
         if _ra().AIAgent._is_thinking_only_assistant(m, drop_codex_reasoning_items=drop_codex_reasoning_items):
             prev_dropped_thinking = True
@@ -2139,7 +2139,7 @@ def fill_empty_non_final_wire_payload(msg: dict[str, Any], *, is_final: bool) ->
         return False
     if _msg_has_payload(msg):
         return False
-    msg["content"] = _INTERRUPTED_PLACEHOLDER
+    msg["content"] = interrupted_placeholder()
     return True
 
 
@@ -2249,7 +2249,7 @@ def repair_empty_non_final_messages(messages: list[dict[str, Any]]) -> list[dict
         # Tool results are checked by their own pairing pass; empty ones are a separate concern.
         if idx != last_idx and isinstance(msg, dict) and msg.get("role") in ("assistant", "user") and not _msg_has_payload(msg):
             # Shallow-copy so stored history / prompt caching stays byte-stable.
-            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})
+            repaired.append({**msg, "content": interrupted_placeholder()})
             healed += 1
         else:
             repaired.append(msg)
@@ -3106,8 +3106,7 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     The steer is emitted as a NEW ``role:"user"`` message appended after the
     last tool result (marker text included), so:
 
-    - the model still sees the self-describing out-of-band marker (same text,
-      same provenance semantics);
+    - the model sees the frame described by STEER_CHANNEL_NOTE;
     - message-role alternation stays legal — ``assistant(tool_calls) → tool →
       user`` is the documented "user jumped in mid-run" pattern that
       ``repair_message_sequence`` deliberately keeps;

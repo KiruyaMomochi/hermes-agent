@@ -1,6 +1,6 @@
-"""The pure turn policy the store applies inside its transactions, shared by the application and every backend.
+"""Turn policy shared by the application and every backend.
 
-Which user rows are human turns (compaction carriers split into their handoff scaffold and live ask, synthetic nudges and display-only rows excluded), how a carrier projects for display, what /retry may resend, how content is sanitized and projected for the durable row, the alternation repair of a replayed transcript, tool-call identity across rows, and the skill-scaffold describer previews use. Standard library and the persistence contracts only.
+Notice recognition resolves the active profile lazily, including on store reads.
 """
 
 from __future__ import annotations
@@ -139,6 +139,8 @@ def drop_stale_api_content(msg: dict[str, Any]) -> None:
 
 STEER_DISPLAY_KIND = "steer"
 
+# New steers are standalone user rows. Older transcripts use a longer heading whose explanation
+# changed over time, sometimes appended to a tool result. Pair each stable lead with its own close.
 # The marker a mid-turn steer is delivered in (``agent.prompt_builder.format_steer_marker``, which documents it).
 # Here so storage can read a steer row's words, re-exported from ``agent.prompt_builder``.
 STEER_MARKER_OPEN = (
@@ -148,26 +150,54 @@ STEER_MARKER_OPEN = (
 STEER_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
 # Stable prefix of the opening marker: its wording may evolve, so an older row is found by this.
 _STEER_MARKER_LEAD = "[OUT-OF-BAND USER MESSAGE"
+_HUD_STEER_LEAD = "[Steer // "
+_STEER_CLOSERS = {_STEER_MARKER_LEAD: STEER_MARKER_CLOSE, _HUD_STEER_LEAD: "[/Steer]"}
+STEER_MARKER_LEADS = tuple(_STEER_CLOSERS)
+_STEER_HEADER = re.compile("(" + "|".join(map(re.escape, STEER_MARKER_LEADS)) + r")[^\[\]\r\n]*\]")
 
 
-def steer_marker_text(text: Any) -> Optional[str]:
-    """The user's words inside the steer marker in *text*, else None."""
+def steer_channel_note(note: str) -> str:
+    """At prompt build only, align a stock or historical HUD example with the live frame."""
+    from tools.notice_text import notice_text
+    header = _STEER_HEADER.search(note)
+    if not header:
+        return note
+    closer = _STEER_CLOSERS[header[1]]
+    body, sep, tail = note[header.end():].partition(closer)
+    if not sep:
+        return note
+    return note[:header.start()] + notice_text("steer.open") + body + notice_text("steer.close") + tail
+
+
+def steer_marker_leads() -> tuple[str, ...]:
+    from tools.notice_text import notice_text
+    opener = notice_text("steer.open").lstrip()
+    return (*STEER_MARKER_LEADS, opener) if opener and not opener.startswith(STEER_MARKER_LEADS) else STEER_MARKER_LEADS
+
+
+def steer_marker_text(text: Any, *, legacy_tool: bool = False) -> Optional[str]:
+    """Read a stored steer. Only the legacy frame was ever delivered inside tool output."""
     if not isinstance(text, str) or not text:
         return None
-    start = text.find(STEER_MARKER_OPEN)
-    if start == -1:
-        # Fallback: marker wording may evolve; look for the stable prefix, then skip to the end of the opening line.
-        start = text.find(_STEER_MARKER_LEAD)
-        if start == -1:
+    if legacy_tool and _STEER_MARKER_LEAD not in text:
+        return None  # Avoid a regex scan over every tool result during compression.
+    if not legacy_tool:
+        from tools.notice_text import notice_text
+        opener = notice_text("steer.open").lstrip()
+        if opener and (start := text.find(opener + "\n")) >= 0:
+            closer = notice_text("steer.close").rstrip()
+            body, sep, _ = text[start + len(opener):].partition("\n" + closer)
+            if closer and sep:
+                return body.strip() or None
+    for header in _STEER_HEADER.finditer(text):
+        lead = header[1]
+        if legacy_tool and lead != _STEER_MARKER_LEAD:
+            continue
+        end = text.find(_STEER_CLOSERS[lead], header.end())
+        if end == -1:
             return None
-        nl = text.find("\n", start)
-        start = nl + 1 if nl != -1 else start + len(_STEER_MARKER_LEAD)
-    else:
-        start += len(STEER_MARKER_OPEN)
-    end = text.find(STEER_MARKER_CLOSE, start)
-    if end == -1:
-        return None
-    return text[start:end].strip() or None
+        return text[header.end():end].strip() or None
+    return None
 
 
 def steer_display_text(message: Mapping[str, Any]) -> Optional[str]:
@@ -219,6 +249,33 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]"
 
 
+# User-role runtime notices, not the Steer or Redirect frames that carry human words.
+# Keep the desktop fallback (src/lib/system-notices.ts) in sync.
+HUD_NOTICE_PREFIXES = (
+    "[Continue // ", "[Retry // ", "[Skills // ", "[Surface // ", "[Model // ", "[Personality // ",
+    "[Budget // ", "[Verify // ", "[LSP // ", "[Kanban // ", "[Gateway // ",
+)
+_LEGACY_LSP_PREFIX = "[System note: the language server reported problems in files you edited this turn, after "
+
+# The crash marker is also read before display typing has reached disk.
+AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn was interrupted mid-run"
+_HUD_AUTO_CONTINUE_PREFIX = "[Gateway // previous turn was interrupted"
+_LEGACY_GATEWAY_INTERRUPT = "[System note: The previous turn was interrupted by a gateway "
+AUTO_CONTINUE_NOTE_PREFIXES = (AUTO_CONTINUE_NOTE_PREFIX, _HUD_AUTO_CONTINUE_PREFIX, _LEGACY_GATEWAY_INTERRUPT)
+
+
+def is_auto_continue_note(text: str) -> bool:
+    from tools.notice_text import configured_system_notice_prefixes
+    return text.lstrip().startswith(AUTO_CONTINUE_NOTE_PREFIXES + configured_system_notice_prefixes(
+        "gateway.resume_recovery", "gateway.auto_continue_crash"))
+
+
+SYSTEM_NOTICE_PREFIXES = (
+    "[System:", "[SYSTEM NOTICE", *HUD_NOTICE_PREFIXES, _LEGACY_LSP_PREFIX,
+    AUTO_CONTINUE_NOTE_PREFIX, _LEGACY_GATEWAY_INTERRUPT, "[System note: A new message has arrived. The conversation ",
+)
+MODEL_SWITCH_PREFIXES = ("[System: The active model for this chat has changed to ", "[Model // active model changed to ")
+
 # Named so _is_synthetic_compression_user_turn can recognize a crash-persisted nudge by
 # content (the store's projection strips the _length_continuation_nudge tag).
 _LENGTH_CONTINUATION_NETWORK_STUB = (
@@ -239,7 +296,6 @@ _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB = (
 # The dropped-tools variant interpolates tool names; matched by prefix.
 _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX = "[System: Your previous tool call "
 
-
 # Codex/Responses turns that returned only internal reasoning: a bare retry would be
 # byte-identical, so the model repeats it.
 _CODEX_INCOMPLETE_NUDGE = (
@@ -247,7 +303,6 @@ _CODEX_INCOMPLETE_NUDGE = (
     "visible answer or tool call. Do not keep thinking. Produce your final answer as plain text "
     "now (or make the tool call you were planning).]"
 )
-
 
 # Re-prompt after an acknowledgment-only Codex/Responses reply.
 _CODEX_ACK_CONTINUATION_NUDGE = (
@@ -275,6 +330,73 @@ _EMPTY_TOOL_RESPONSE_NUDGE = (
     "You just executed tool calls but returned an empty response. Please process the tool "
     "results above and continue with the task."
 )
+
+_HUD_LENGTH_CONTINUATION_NETWORK_STUB = (
+    "[Continue // stream cut by network error] Transport interruption only — your tools remain available. "
+    "Resume from the cut without repeating prior text."
+)
+_HUD_LENGTH_CONTINUATION_OUTPUT_LIMIT = (
+    "[Continue // output hit length limit] Resume directly from the cut without repeating prior text."
+)
+_HUD_LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX = "[Continue // tool call "
+_HUD_CODEX_INCOMPLETE_NUDGE = "[Retry // thinking-only turn] Emit your visible reply or planned tool call now."
+_HANDOFF_ECHO_RETRY_HINT_DEFAULT = (
+    "[System: Your previous reply repeated the context-compaction handoff instead of answering. "
+    "That summary is reference only. Reply to the latest user message now.]"
+)
+_LENGTH_CONTINUATION_TEXTS = frozenset({
+    _LENGTH_CONTINUATION_OUTPUT_LIMIT, _LENGTH_CONTINUATION_NETWORK_STUB,
+    _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
+    _HUD_LENGTH_CONTINUATION_OUTPUT_LIMIT, _HUD_LENGTH_CONTINUATION_NETWORK_STUB,
+})
+_DROPPED_TOOLS_PREFIXES = (
+    _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX, _HUD_LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
+)
+_CODEX_INCOMPLETE_NUDGES = (_CODEX_INCOMPLETE_NUDGE, _HUD_CODEX_INCOMPLETE_NUDGE)
+_BUILTIN_RETRY_NUDGES = frozenset({
+    _CODEX_INCOMPLETE_NUDGE, _CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE,
+    _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE, _HANDOFF_ECHO_RETRY_HINT_DEFAULT,
+})
+
+
+# Only these notices are complete on one line. Verify, LSP, Kanban and recovery
+# notes have their own blank-line-delimited bodies that are NOT user messages.
+_SINGLE_LINE_NOTICES = ("[Model // ", "[Personality // ", "[Continue // ", "[Retry // ", "[Budget // ", "[SYSTEM NOTICE")
+
+
+def without_merged_notices(text: str, *, extra_single_line_prefixes: tuple[str, ...] = ()) -> str:
+    """Undo leading notice + prompt joins from alternation repair, on display/index copies only."""
+    if "\n\n" not in text:
+        return text
+    from tools.notice_text import configured_system_notice_prefixes
+    single_line = _SINGLE_LINE_NOTICES + extra_single_line_prefixes + configured_system_notice_prefixes(
+        "model.", "personality.", "continue.", "retry.", "budget.", "surface.")
+    while text:
+        marker, _, rest = text.partition("\n\n")
+        marker = marker.strip()
+        if "\n" in marker or not rest.strip():
+            break
+        if not (marker.startswith(single_line) or marker in _BUILTIN_RETRY_NUDGES
+                or (marker.startswith("[System:") and marker.endswith("]"))):
+            break
+        text = rest
+    return text
+
+
+def is_recovery_nudge(text: str, *, extra_prefixes: tuple[str, ...] = ()) -> bool:
+    """Narrow check for title generation, where an arbitrary [System: …] opener can be a user note."""
+    from tools.notice_text import configured_system_notice_prefixes
+    return (text in _BUILTIN_RETRY_NUDGES or text in _LENGTH_CONTINUATION_TEXTS
+            or text.startswith(_DROPPED_TOOLS_PREFIXES)
+            or text.startswith(("[Continue // ", "[Retry // ", *extra_prefixes))
+            or text.startswith(configured_system_notice_prefixes("continue.", "retry.")))
+
+
+def is_system_notice_text(text: str, *, extra_prefixes: tuple[str, ...] = ()) -> bool:
+    """Fallback for untyped user rows. Two built-in retry prompts have no bracketed header."""
+    from tools.notice_text import system_notice_prefixes
+    return (text.lstrip().startswith(SYSTEM_NOTICE_PREFIXES + extra_prefixes)
+            or text.strip() in _BUILTIN_RETRY_NUDGES or text.lstrip().startswith(system_notice_prefixes()))
 
 
 HISTORICAL_TASK_HEADING = "## Historical Task Snapshot"
@@ -433,6 +555,9 @@ INFLIGHT_TASK_RESTATEMENT = "compaction_inflight_task_restatement"
 # after it (#132934), defeating the byte-exact match; the classifier falls back to a
 # marker + compaction-vocabulary check so those rows still classify as handoffs.
 _HANDOFF_MARKER_PREFIX = "[CONTEXT COMPACTION — REFERENCE ONLY]"
+# Stable framing keeps profile-local prose recognizable after resume or a profile change.
+CUSTOM_SUMMARY_PREFIX_START = "[CONTEXT COMPACTION]\n"
+CUSTOM_SUMMARY_PREFIX_END = "\n[/CONTEXT COMPACTION]"
 # Opening window the confirmation tokens must land in, and the tokens themselves.
 _PARAPHRASED_HANDOFF_WINDOW = 400
 _PARAPHRASED_HANDOFF_TOKENS = ("compacted", "handoff")
@@ -532,6 +657,8 @@ def _starts_with_summary_prefix(text: str, paraphrased: bool = False) -> bool:
     """Return True if *text* begins with any known handoff prefix, or (when
     *paraphrased*) with the bracketed compaction marker followed by compaction
     vocabulary in the opening window (model-paraphrased handoff, #132934)."""
+    if text.startswith(CUSTOM_SUMMARY_PREFIX_START) and CUSTOM_SUMMARY_PREFIX_END in text:
+        return True
     if text.startswith((
         SUMMARY_PREFIX,
         LEGACY_SUMMARY_PREFIX,
@@ -577,7 +704,7 @@ def _has_compressed_summary_metadata(message: Any) -> bool:
     return isinstance(message, dict) and bool(message.get(COMPRESSED_SUMMARY_METADATA_KEY))
 
 
-def _is_length_continuation_nudge(message: Any) -> bool:
+def _is_length_continuation_nudge(message: Any, *, extra_prefixes: tuple[str, ...] = ()) -> bool:
     """Recognize replayed continuation nudges after their private tag was stripped."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
@@ -587,10 +714,17 @@ def _is_length_continuation_nudge(message: Any) -> bool:
     if not isinstance(content, str):
         return False
     text = strip_leading_timestamp_prefixes(content.lstrip()).strip()
-    return text in (
-        _LENGTH_CONTINUATION_OUTPUT_LIMIT, _LENGTH_CONTINUATION_NETWORK_STUB,
-        _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
-    ) or text.startswith(_LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX)
+    from tools.notice_text import notice_prefixes
+    prefixes = (*_DROPPED_TOOLS_PREFIXES, "[Continue // ", *extra_prefixes, *notice_prefixes("continue"))
+    return text in _LENGTH_CONTINUATION_TEXTS or text.startswith(prefixes)
+
+
+def is_runtime_scaffolding(text: str) -> bool:
+    """Preserve actionable delegation results and upstream unconfigured Kanban turn semantics."""
+    from tools.notice_text import configured_system_notice_prefixes, notice_prefixes
+    return (is_recovery_nudge(text) or text.startswith(HUD_NOTICE_PREFIXES)
+            or text.startswith(configured_system_notice_prefixes())
+            or text.startswith((HOOK_WAKE_PREFIX, *notice_prefixes("process"))))
 
 
 _LEGACY_BACKGROUND_NOTICE = re.compile(
@@ -605,16 +739,17 @@ def is_runtime_user_text(content: Any) -> bool:
     text = strip_leading_timestamp_prefixes(_content_text_for_contains(content).lstrip()).strip()
     if not text:
         return False
-    return _LEGACY_BACKGROUND_NOTICE.match(text) is not None or text in {
-        COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
-        MAX_ITERATIONS_SUMMARY_REQUEST, _CODEX_INCOMPLETE_NUDGE, _CODEX_ACK_CONTINUATION_NUDGE,
-        _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE,
-        _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
-        _LENGTH_CONTINUATION_OUTPUT_LIMIT,
-    } or text.startswith((
-        _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, HOOK_WAKE_PREFIX, TODO_INJECTION_HEADER + "\n",
-        _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX, *EXTRA_RUNTIME_USER_PREFIXES,
-    ))
+    text = without_merged_notices(text)
+    return (
+        _LEGACY_BACKGROUND_NOTICE.match(text) is not None
+        or text.startswith(EXTRA_RUNTIME_USER_PREFIXES)
+        or is_runtime_scaffolding(text)
+        or text in (
+            COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
+            MAX_ITERATIONS_SUMMARY_REQUEST,
+        )
+        or text.startswith(TODO_INJECTION_HEADER + "\n")
+    )
 
 
 def extract_human_user_text(message: Mapping[str, Any]) -> str:
@@ -862,6 +997,8 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
         }
         if durable_metadata:
             candidate["display_metadata"] = durable_metadata
+    if isinstance(candidate.get("content"), str):
+        candidate["content"] = without_merged_notices(candidate["content"])
     drop_stale_api_content(candidate)
     if not _is_real_user_turn(candidate):
         return handoff, None

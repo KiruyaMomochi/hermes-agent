@@ -14,9 +14,10 @@ it('asks the owner for the display projection on every rendering resume', () => 
   expect(canonicalRequest('session.activate', { session_id: 's', omit_messages: true }).params).toEqual({ session_id: 's' })
 })
 
-it('renders display_messages and keeps the stored rows for rewind targeting', () => {
-  const marker = '[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nfocus on the numbers\n[/OUT-OF-BAND USER MESSAGE]'
-
+it.each([
+  ['current', '[Steer // mid-turn user message]\nfocus on the numbers\n[/Steer]'],
+  ['legacy', '[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nfocus on the numbers\n[/OUT-OF-BAND USER MESSAGE]']
+])('renders display_messages and keeps the %s steer row for rewind targeting', (_format, marker) => {
   const stored = [
     { role: 'user', content: '[CONTEXT COMPACTION — REFERENCE ONLY] summary END OF CONTEXT SUMMARY', row_id: 1 },
     { role: 'user', content: 'run the tool', row_id: 2 },
@@ -42,6 +43,8 @@ it('renders display_messages and keeps the stored rows for rewind targeting', ()
   const text = JSON.stringify(rendered)
   expect(text).not.toContain('CONTEXT COMPACTION')
   expect(text).not.toContain('OUT-OF-BAND')
+  expect(text).not.toContain('[Steer // ')
+  expect(snapshot.stored_messages[4].content).toBe(marker)
   expect(rendered.filter(row => row.role === 'user').map(row => row.text)).toEqual(['run the tool', 'focus on the numbers'])
   expect(text).toContain('notes.txt')
   // Controls still see the stored rows: /undo targets the steer row by its durable id.

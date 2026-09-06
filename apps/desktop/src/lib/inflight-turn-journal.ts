@@ -16,6 +16,7 @@ import {
 } from '@/lib/chat-messages/coverage'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 import { scheduleStreamWork } from '@/lib/stream-work-clock'
+import { isSystemNoticeText } from '@/lib/system-notices'
 
 /**
  * Crash-survivable in-flight turn journal.
@@ -311,6 +312,7 @@ function isSnapshot(value: unknown): value is InFlightTurnSnapshot {
         validSubmission(message) &&
         (message.error === undefined || typeof message.error === 'string') &&
         (message.branchGroupId === undefined || typeof message.branchGroupId === 'string') &&
+        (message.displayKind === undefined || typeof message.displayKind === 'string') &&
         (message.hidden === undefined || typeof message.hidden === 'boolean') &&
         (message.interim === undefined || typeof message.interim === 'boolean') &&
         (message.recovered === undefined || typeof message.recovered === 'boolean') &&
@@ -542,6 +544,7 @@ function boundedMessages(messages: ChatMessage[]): ChatMessage[] | null {
     ...(message.branchGroupId === undefined
       ? {}
       : { branchGroupId: boundedString(message.branchGroupId, MAX_METADATA_CHARS) }),
+    ...(message.displayKind ? { displayKind: boundedString(message.displayKind, MAX_METADATA_CHARS) } : {}),
     ...(message.hidden === undefined ? {} : { hidden: message.hidden }),
     ...(message.interim === undefined ? {} : { interim: message.interim }),
     ...(message.recovered === undefined ? {} : { recovered: message.recovered }),
@@ -716,8 +719,8 @@ function promptHoldsSubmission(message: ChatMessage, submissionId: string): bool
 function findPromptIndex(messages: ChatMessage[], prompt: ChatMessage, runStart?: number): number {
   const afterIndex = runStart ?? -1
   const compatible = (message: ChatMessage) =>
-    message.role === 'user' &&
-    (prompt.rowId === undefined || message.rowId === undefined || message.rowId === prompt.rowId)
+    (prompt.rowId === undefined || message.rowId === undefined || message.rowId === prompt.rowId) &&
+    isPromptRow(message)
   const submissionId = promptSubmissionId(prompt)
 
   // Identity outranks content (e.g. blob URLs become retained paths).
@@ -883,7 +886,7 @@ function journalTailAlreadyCommitted(
   }
 
   // Hidden prompts (bots mode, slash commands) start turns too.
-  const lastTurnStart = baseMessages.findLastIndex(message => message.role === 'user')
+  const lastTurnStart = baseMessages.findLastIndex(isPromptRow)
   const lastSubmission = lastTurnStart >= 0 ? promptSubmissionId(baseMessages[lastTurnStart]) : undefined
   const journalSubmission = journalPrompt && promptSubmissionId(journalPrompt)
   const canMatchByText =
@@ -907,13 +910,17 @@ function journalTailAlreadyCommitted(
   )
 }
 
+// A recovery nudge is neither an anchor for a journaled prompt nor the end of its turn.
+function isPromptRow(message: ChatMessage): boolean {
+  return message.role === 'user' && (Boolean(message.displayKind) || !isSystemNoticeText(chatMessageText(message)))
+}
+
 function isCommittedPromptRow(message: ChatMessage): boolean {
   return (
-    message.role === 'user' &&
+    isPromptRow(message) &&
     !message.recovered &&
     !message.id.startsWith('user-inflight-') &&
-    !message.id.startsWith('user-queued-') &&
-    !chatMessageText(message).trimStart().startsWith('[System:')
+    !message.id.startsWith('user-queued-')
   )
 }
 
@@ -1568,7 +1575,7 @@ export function mergeInFlightMessages(
     baseMessages = snapshot.messages
   }
 
-  const nextUserIndex = baseMessages.findIndex((message, index) => index > matchingUserIndex && message.role === 'user')
+  const nextUserIndex = baseMessages.findIndex((message, index) => index > matchingUserIndex && isPromptRow(message))
   const end = nextUserIndex < 0 ? baseMessages.length : nextUserIndex
   const afterUser = baseMessages.slice(matchingUserIndex + 1, end)
 

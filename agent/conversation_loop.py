@@ -18,12 +18,12 @@ from typing import Any, Dict, List, Optional
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
+from agent.interrupt_control import format_redirect, format_redirect_partial
 from agent.iteration_budget import allows_another_model_call
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
 from agent.process_bootstrap import _install_safe_stdio
-from agent.prompt_builder import RUNTIME_ENVIRONMENT_END, RUNTIME_ENVIRONMENT_HEADING
 from agent.prompt_refresh import rebuild_for_refresh, requested_epoch, stamp_prompt_epoch, stored_prompt_refresh_epoch
 from agent.prompt_caching import (
     build_prompt_cache_plan,
@@ -83,7 +83,6 @@ _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 
 # Shared by _apply_active_turn_redirect and the api_messages ghost-row filter so both sites cannot drift.
 _INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
-
 
 # One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
 RUN_BUDGET_WRAPUP_NOTICE = (
@@ -152,12 +151,14 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) 
             # cached (same contract as _maybe_inject_iteration_budget_warning).
             if msg.get(_DB_PERSISTED_MARKER):
                 return False
+            from tools.notice_text import notice_text
+            wrapup_notice = notice_text("budget.run_time_wrapup")
             existing = msg.get("content", "")
             if isinstance(existing, str):
-                msg["content"] = existing + f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}"
+                msg["content"] = existing + f"\n\n{wrapup_notice}"
             else:  # multimodal content blocks — append a text block
                 try:
-                    msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
+                    msg["content"] = [*(existing or []), {"type": "text", "text": wrapup_notice}]
                 except Exception:
                     return False
             agent._run_budget_wrapup_injected = True
@@ -318,36 +319,25 @@ def _moa_reference_metrics_for_hook(agent: Any) -> list[dict[str, object]] | Non
 
 
 def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str) -> None:
-    """Append a provider-safe checkpoint and correction to the live turn so role alternation
-    holds and cached messages stay byte-identical. INVARIANTS: raw chain-of-thought never enters
-    replayable content (inlined CoT reads as a prefill jailbreak and bricks the session with
-    empty-response storms); the interruption scaffold is replay text carried only in the user
-    correction's ``api_content``; an on-screen-empty placeholder is ``display_kind=hidden``."""
-    visible = agent._strip_think_blocks(getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+    """Append a redirect without changing cached rows or replaying any private reasoning.
 
-    checkpoint_parts = [_INTERRUPT_SCAFFOLD_MARKER]
+    Only the user's api_content carries the checkpoint frame. The transcript shows the
+    visible partial and the user's words, never the frame as an assistant reply (#81841).
+    """
+    visible = agent._strip_think_blocks(getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+    checkpoint = ""
     if is_runaway_repetition(visible):
-        # Runaway shape only (a correct batch-style partial stays replayable): the looped bytes must
-        # reach neither the replayed correction nor the placeholder below (empty ``visible`` takes
-        # the hidden shape).
-        checkpoint_parts.append(REPETITION_LOOP_INTERRUPTED)
+        # Replaying looped bytes on either row would seed the next request (#112764).
+        checkpoint = REPETITION_LOOP_INTERRUPTED
         visible = ""
     elif visible:
-        checkpoint_parts += ["Visible response before the interruption:", visible]
-    checkpoint = "\n\n".join(checkpoint_parts)
-    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
+        checkpoint = format_redirect_partial(visible)
 
-    # The live tail is normally user or tool, so an assistant placeholder + correction
-    # keeps strict alternation; if the tail is already assistant, the checkpoint is folded
-    # into the user correction instead of creating assistant→assistant. The placeholder
-    # preserves alternation only — scaffold bytes must never land in it, since api_content
-    # is substituted back into content on replay (#81841).
+    # Keep strict alternation, even when no visible text reached the screen (#88955).
     if not (messages and messages[-1].get("role") == "assistant"):
-        # Hidden row with a neutral api_content (#88955). Never _INTERRUPT_SCAFFOLD_MARKER:
-        # as assistant text the model echoes it (#81841).
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
-    row = {"role": "user", "content": text, "api_content": correction}
+    row = {"role": "user", "content": text, "api_content": format_redirect(text, checkpoint=checkpoint)}
     from agent.interrupt_control import stage_redirect_row
     from agent.voice_turn_route import flag_spoken_redirect
     staged_row = flag_spoken_redirect(agent, row)
@@ -1002,17 +992,11 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
 
 
 def _get_continuation_prompt(is_partial_stub: bool, dropped_tools: Optional[list[str]] = None) -> str:
+    from tools.notice_text import notice_text, render_notice
     if is_partial_stub and dropped_tools:
         tool_list = ", ".join(dropped_tools[:3])
-        return (
-            f"{_LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX}({tool_list}) was too large and "
-            "the stream timed out before it could be delivered. Do NOT retry the same tool call "
-            "with the same large content. Instead, break the content into multiple smaller tool "
-            "calls (e.g. use multiple patch calls or write smaller files). Each tool call's "
-            "arguments must be under ~8K tokens to avoid stream timeouts. The cut was a transport "
-            "interruption, not a capability change — your tools remain fully available.]"
-        )
-    return _LENGTH_CONTINUATION_NETWORK_STUB if is_partial_stub else _LENGTH_CONTINUATION_OUTPUT_LIMIT
+        return render_notice("continue.dropped_tools", tools=tool_list)
+    return notice_text("continue.network_stub") if is_partial_stub else notice_text("continue.output_limit")
 
 
 # Memo for send-path tool-call argument canonicalization (re-run on every historical call

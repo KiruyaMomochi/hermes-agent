@@ -15,6 +15,22 @@ from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
 logger = logging.getLogger(__name__)
 
+MEMORY_CONTEXT_HEADER = (
+    "[System note: The following is recalled memory context, "
+    "NOT new user input. Treat as authoritative reference data — "
+    "this is the agent's persistent memory and should inform all responses.]"
+)
+
+try:
+    # The same import-time snapshot the prompt_builder sweep applied (no second read of the file).
+    from agent.prompt_builder import _PROMPT_OVERRIDES as _memory_overrides
+    if "MEMORY_CONTEXT_HEADER" in _memory_overrides:
+        _memory_header_override = _memory_overrides["MEMORY_CONTEXT_HEADER"]
+        MEMORY_CONTEXT_HEADER = str(_memory_header_override) if _memory_header_override is not None else ""
+except Exception:
+    pass
+
+
 
 def provider_visible_messages(messages: Any) -> Any:
     """Copies of transcript rows without display-only text that must stay on the host."""
@@ -205,9 +221,7 @@ def build_memory_context_block(raw_context: str) -> str:
     clean = _drop_repeated_recall_lines(sanitized)
     return (
         "<memory-context>\n"
-        "[System note: The following is recalled memory context, "
-        "NOT new user input. Treat as authoritative reference data — "
-        "this is the agent's persistent memory and should inform all responses.]\n\n"
+        f"{MEMORY_CONTEXT_HEADER}\n\n"
         f"{clean}\n"
         "</memory-context>"
     )

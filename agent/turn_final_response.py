@@ -159,7 +159,8 @@ def _handoff_echo_action(agent: Any, final_response: Any) -> Literal["keep", "re
     agent._handoff_echo_retried = True
     logger.warning("Model answered with the compaction handoff (%d chars); asking it to reply", len(visible))
     agent._buffer_diagnostic_status("↻ Model repeated its compaction summary — asking it to answer")
-    agent._empty_response_retry_hint = _HANDOFF_ECHO_RETRY_HINT
+    from tools.notice_text import notice_text
+    agent._empty_response_retry_hint = notice_text("retry.handoff_echo")
     return "retry"
 
 
@@ -190,9 +191,7 @@ def finish_text_response(
     continuation path sets ``final_response = None`` so an acknowledgment never suppresses
     iteration-limit summarization; the final message is appended and flushed only after the
     stop gates accept it."""
-    from agent.conversation_loop import (
-        _CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT,
-    )
+    from tools.notice_text import notice_text
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> FinalResponseVerdict:
         return FinalResponseVerdict(
@@ -329,8 +328,8 @@ def finish_text_response(
         append_message(messages, {
             "role": "user",
             "content": (
-                _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
-                else _CODEX_ACK_CONTINUATION_NUDGE
+                notice_text("retry.degenerate_final") if _continuation_kind == "degenerate"
+                else notice_text("retry.codex_ack")
             ),
         })
         agent._session_messages = messages
@@ -395,7 +394,7 @@ def finish_text_response(
         append_message(messages, final_msg)
         append_message(messages, {
             "role": "user",
-            "content": _DROPPED_TOOLCALL_NUDGE_CONTENT,
+            "content": notice_text("retry.dropped_toolcall"),
             "_dropped_toolcall_nudge": True,
         })
         agent._session_messages = messages

@@ -12,10 +12,10 @@ converges at the next rebuild boundary (compaction).
 from __future__ import annotations
 
 import logging
-from typing import Any, List
+from typing import Any, List, Optional
 
 from session_rules.turns import flatten_message_text
-from agent.prompt_builder import RUNTIME_ENVIRONMENT_END, RUNTIME_ENVIRONMENT_HEADING
+from agent.prompt_builder import prompt_label_variants, runtime_environment_markers
 
 logger = logging.getLogger("run_agent")
 
@@ -23,28 +23,68 @@ _SURFACE_SWITCH_NOTE_PREFIX = "[System: This conversation is now being answered 
 # Closes the surface name in the note; platform names are free-form for plugin platforms, so the
 # terminator (not ".") delimits the parse.
 _SURFACE_NAME_END = " — any earlier interface guidance"
+_HUD_SURFACE_SWITCH_FORMAT = ("[Surface // active interface: ", "] Earlier interface guidance")
 
+
+def _surface_switch_formats() -> tuple[tuple[str, str], ...]:
+    from tools.notice_text import notice_text
+    formats: list[tuple[str, str]] = []
+    template = notice_text("surface.switched")
+    if isinstance(template, str) and "{surface}" in template:
+        prefix, _, rest = template.partition("{surface}")
+        end = rest.partition("{")[0]
+        if prefix and (end or not rest):
+            formats.append((prefix, end))
+    for pair in ((_SURFACE_SWITCH_NOTE_PREFIX, _SURFACE_NAME_END), _HUD_SURFACE_SWITCH_FORMAT):
+        if pair not in formats:
+            formats.append(pair)
+    return tuple(formats)
 
 
 def split_runtime_boundary(prompt: str) -> tuple:
     """``(identity, runtime_marker, runtime)`` of a persisted prompt.  Legacy prose may quote
     the runtime heading, but only the new renderer ENDS in the boundary; when the marker is
-    empty the whole prompt is identity."""
-    identity, runtime_marker, runtime = prompt.rpartition(f"\n\n{RUNTIME_ENVIRONMENT_HEADING}\n\n")
-    return (identity, runtime_marker, runtime) if prompt.endswith(RUNTIME_ENVIRONMENT_END) else (prompt, "", "")
+    empty the whole prompt is identity.  The configured markers are tried first, then the
+    built-in ones, so prompts persisted before a ``prompt_overrides.yaml`` change still split."""
+    for heading, end in runtime_environment_markers():
+        # The pairs may share an end marker (only the heading overridden): a pair whose heading
+        # is absent must not claim the prompt, or an older prompt loses its identity portion.
+        if prompt.endswith(end) and (parts := prompt.rpartition(f"\n\n{heading}\n\n"))[1]:
+            return parts
+    return (prompt, "", "")
+
+
+def match_prompt_label(line: str, label: str) -> Optional[tuple]:
+    """``(prefix, value)`` when *line* is a ``<label>: value`` line for canonical *label*, in any
+    label it may have been rendered with (configured or built-in).  Longer prefixes win, so a
+    label that extends another never reads the wrong line; one match per line."""
+    for variant in sorted(prompt_label_variants(label), key=len, reverse=True):
+        prefix = f"{variant}:"
+        if line.startswith(prefix):
+            return prefix, line[len(prefix):].strip()
+    return None
+
+
+def trailer_bounds(prompt: str) -> tuple:
+    """``(start, end)`` offsets of the identity trailer (timestamp + ``Label: value`` lines): the
+    last paragraph before the runtime block.  Earlier prose (memory, context files, plugins) and
+    the runtime block itself are outside it."""
+    identity = split_runtime_boundary(prompt)[0]
+    cut = identity.rfind("\n\n")
+    return (cut + 2 if cut >= 0 else 0), len(identity)
 
 
 def runtime_host_value(prompt: str, label: str) -> str:
     """``Label: value`` from the host lines of a persisted prompt (``Current working directory``);
-    new prompts delimit runtime hints, legacy prompts put them before context.  "" when absent."""
+    new prompts delimit runtime hints, legacy prompts put them before context.  "" when absent.
+    *label* is the canonical English name; overridden labels are matched too."""
     _identity, runtime_marker, runtime = split_runtime_boundary(prompt)
-    prefix = f"{label}:"
     host_lines = (runtime.split("\n\n", 1)[0] if runtime_marker else prompt).splitlines()
     for idx, line in enumerate(host_lines):
-        if line.startswith("User home directory:"):
+        if match_prompt_label(line, "User home directory"):
             for candidate in host_lines[idx + 1: idx + 4]:
-                if candidate.startswith(prefix):
-                    return candidate[len(prefix):].strip()
+                if found := match_prompt_label(candidate, label):
+                    return found[1]
     return ""
 
 
@@ -52,10 +92,10 @@ def identity_line_value(prompt: str, label: str) -> str:
     """``Label: value`` from the trailer paragraph that ends the identity portion (the final
     runtime block is embedder prose, never identity).  Memory, context files and plugin prose
     come earlier and may hold ``Label:`` lines of their own; they are never read as identity,
-    even when the trailer omits the label because its value is empty."""
-    prefix = f"{label}:"
-    trailer = split_runtime_boundary(prompt)[0].rsplit("\n\n", 1)[-1]
-    matches = [line[len(prefix):].strip() for line in trailer.splitlines() if line.startswith(prefix)]
+    even when the trailer omits the label because its value is empty.  *label* is the canonical
+    English name; an overridden label is matched too."""
+    start, end = trailer_bounds(prompt)
+    matches = [found[1] for line in prompt[start:end].splitlines() if (found := match_prompt_label(line, label))]
     return matches[-1] if matches else ""
 
 
@@ -66,6 +106,7 @@ def _last_announced_surface(conversation_history: Any) -> str:
     is the last thing the model was told it runs on.  Reading it back is also what keeps a fresh
     AIAgent per turn (the gateway shape) from stacking one copy of the note per turn."""
     # One tool-heavy turn can push the only notice outside a fixed row window.
+    formats = _surface_switch_formats()
     for msg in reversed(conversation_history or []):
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
@@ -73,9 +114,14 @@ def _last_announced_surface(conversation_history: Any) -> str:
         text = msg.get("api_content")
         if not isinstance(text, str) or not text:
             text = flatten_message_text(msg.get("content"))
-        if _SURFACE_SWITCH_NOTE_PREFIX in text:
-            tail = text.rsplit(_SURFACE_SWITCH_NOTE_PREFIX, 1)[1]
-            return tail.split(_SURFACE_NAME_END, 1)[0].strip()
+        candidates = [
+            (pos, prefix, end)
+            for prefix, end in formats
+            if (pos := text.rfind(prefix)) >= 0 and end in text[pos + len(prefix):]
+        ]
+        if candidates:
+            start, prefix, end = max(candidates, key=lambda item: (item[0], len(item[2])))
+            return text[start + len(prefix):].partition(end or "\n")[0].strip()
     return ""
 
 
@@ -92,11 +138,8 @@ def note_inert_pinned_tools(agent: Any, built_for_this_surface: list[str]) -> No
     note = getattr(agent, "_surface_switch_note", "") or ""
     if not inert or not note:
         return
-    agent._surface_switch_note = note + (
-        "\n[System: These tools stay listed for this conversation (dropping them would discard "
-        "the cached request prefix) but were not loaded for this interface — expect a call to "
-        f"one of them to fail: {', '.join(inert)}.]"
-    )
+    from tools.notice_text import render_notice
+    agent._surface_switch_note = note + "\n" + render_notice("surface.inert_tools", tools=", ".join(inert))
 
 
 def stage_turn_reply_surface(agent: Any, prompt: str | None, conversation_history: Any) -> None:
@@ -139,12 +182,9 @@ def stage_surface_switch_note(agent: Any, prompt: str, conversation_history: Any
         return False
     from agent.system_prompt import platform_hint
     hint = platform_hint(agent, reply_surface=current) if described != current else ""
+    from tools.notice_text import render_notice
     where = "the guidance below" if hint else "the interface section in the system prompt above"
-    note = (
-        f"{_SURFACE_SWITCH_NOTE_PREFIX}{current}{_SURFACE_NAME_END} in this conversation is "
-        f"superseded — follow {where} for formatting, file delivery and any interface-specific "
-        "capability.]"
-    )
+    note = render_notice("surface.switched", surface=current, where=where)
     agent._surface_switch_note = f"{note}\n{hint}" if hint else note
     logger.info(
         "Session %s switched surface %s -> %s; keeping the stored system prompt and delivering "

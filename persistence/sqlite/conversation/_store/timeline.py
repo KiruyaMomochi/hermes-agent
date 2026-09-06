@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import re
+from tools.notice_text import notice_prefixes
 from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
@@ -49,9 +50,9 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
         "display_kind": display_kind, "_compressed_summary": bool(summary),
         "display_metadata": _decode_display_metadata(display_metadata),  # names a re-stated request (#131104)
     })
-    if message is None or user_originated_turn_view(message) is None:
+    if message is None or (human := user_originated_turn_view(message)) is None:
         return ""
-    content = message.get("content")
+    content = human.get("content")
     if display_kind == STEER_DISPLAY_KIND:  # the user's words, not the marker wrapping them
         content = steer_marker_text(flatten_message_text(content))
         if content is None:
@@ -61,6 +62,8 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
             part if isinstance(part, str) else part.get("text", "")
             for part in content if isinstance(part, (str, dict)))
     if not isinstance(content, str):
+        return ""
+    if content.lstrip().startswith(notice_prefixes()):
         return ""
     text = " ".join(content.split())
     if not text or _SYNTHETIC_PROMPT.match(text):

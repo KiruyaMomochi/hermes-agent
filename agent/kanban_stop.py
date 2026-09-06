@@ -1,7 +1,7 @@
 """Turn-end guard for kanban workers, which must end with a terminal board tool that hands
 the card to whoever owns it next (``kanban_complete``, ``kanban_block``,
-``kanban_request_review``, ``kanban_request_changes``). Some models narrate the next step
-and stop with no tool calls; Hermes treats that as a clean exit → ``rc=0`` → dispatcher
+``kanban_schedule``, ``kanban_request_review``, ``kanban_request_changes``). Some models narrate
+the next step and stop with no tool calls; Hermes treats that as a clean exit → ``rc=0`` → dispatcher
 ``protocol_violation``. Policy-only: return a bounded synthetic nudge so the loop continues
 instead of exiting.
 """
@@ -26,6 +26,14 @@ _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_request_review",
     "kanban_request_changes",
 })
+
+KANBAN_HANDOFF_GUIDANCE = (
+    "Finish any remaining deliverables and hand off with a board tool:\n"
+    "- `kanban_complete(summary=..., artifacts=[...])` for verified work needing no further review.\n"
+    "- `kanban_request_review(summary=...)` for same-card review.\n"
+    "- Reviewers: `kanban_complete` to approve or `kanban_request_changes(reason=...)` to send back.\n"
+    "- `kanban_block(reason=...)` for a blocker, or `kanban_schedule` to wait for a time or event."
+)
 
 _DEFAULT_MAX_ATTEMPTS = 2
 
@@ -80,22 +88,11 @@ def build_kanban_stop_nudge(
     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
     # The transcript is the status source: this text is only reached when the session made no
     # handoff call, so it never tells a worker to close a card it already sent to review.
-    return (
-        "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
-        "terminal state for the board.\n\n"
-        f"Task `{tid}` has not been handed off: this session made no terminal board "
-        "call (`kanban_complete` / `kanban_request_review` / `kanban_block`). Ending now "
-        "causes a protocol violation (clean exit with the card still `running`).\n\n"
-        "Do this immediately in your next response — do not narrate intent:\n"
-        "1. Finish any remaining deliverable (write the required file(s) now).\n"
-        "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work is done "
-        "and needs no review, `kanban_request_review(summary=...)` if it is a code "
-        "change that needs same-card review, OR `kanban_block(reason=...)` if you are "
-        "blocked. Reviewers approve with `kanban_complete` or send the card back with "
-        "`kanban_request_changes(reason=...)`.\n\n"
-        "Never end a turn with only a promise of future action. Repeated "
-        "protocol violations will block this task and require manual intervention.]"
-    )
+    from tools.notice_text import render_notice
+    return render_notice("kanban.stop_nudge", task_id=tid, handoff_guidance=KANBAN_HANDOFF_GUIDANCE)
 
 
-__all__ = ["build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "session_called_kanban_terminal"]
+__all__ = [
+    "KANBAN_HANDOFF_GUIDANCE", "build_kanban_stop_nudge",
+    "kanban_stop_nudge_enabled", "session_called_kanban_terminal",
+]

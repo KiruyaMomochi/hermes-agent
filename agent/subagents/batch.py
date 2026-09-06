@@ -467,7 +467,8 @@ def _run_sync_with_note(batch: _Batch, reason: str) -> str:
     """Inline fallback: run the batch now and explain why it was not detached."""
     result = _execute_and_aggregate(batch)
     if isinstance(result, dict):
-        result["note"] = _SYNC_FALLBACK_NOTES[reason]
+        from tools.prompt_text import tool_text
+        result["note"] = tool_text(f"tool_results.delegate_task.{reason}", _SYNC_FALLBACK_NOTES[reason])
     return json.dumps(result, ensure_ascii=False)
 
 def _resolve_async_wake_sid(
@@ -590,10 +591,12 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
     dispatched_indexes = {i for unit, _ in units for (i, _, _) in unit.children}
     running = [entry for entry in batch.children if entry[0] in dispatched_indexes]
     n = len(running)
+    from tools.prompt_text import tool_text
+    notes = {key: tool_text(f"tool_results.delegate_task.{key}", value) for key, value in _BACKGROUND_NOTES.items()}
     payload = {
         "status": "dispatched", "mode": "background", "count": n,
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
-        "note": _BACKGROUND_NOTES["one"] if n == 1 else _BACKGROUND_NOTES["many"].format(n=n, k=len(units)),
+        "note": notes["one"] if n == 1 else notes["many"].format(n=n, k=len(units)),
     }
     if len(units) > 1 or n < len(batch.children):
         payload["units"] = [
@@ -603,7 +606,7 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
     sids = [getattr(c, "_subagent_id", None) for (_, _, c) in running]
     if any(isinstance(s, str) and s for s in sids):
         payload["subagent_ids"] = sids
-        payload["control_hint"] = _BACKGROUND_NOTES["control_hint"]
+        payload["control_hint"] = notes["control_hint"]
     if batch.refused:
         payload["refused"] = batch.refused
     if batch.waves is not None and batch.waves.queues:
@@ -611,7 +614,7 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
         payload["queue_note"] = _BACKGROUND_NOTES["queued"].format(limit=batch.waves.limit)
     if batch.live_paths and show_transcript_paths():
         payload["live_transcripts"] = list(batch.live_paths)
-        payload["live_transcripts_hint"] = _BACKGROUND_NOTES["live_transcripts_hint"]
+        payload["live_transcripts_hint"] = notes["live_transcripts_hint"]
     return payload
 
 def _units_of(batch: _Batch) -> list[_Batch]:

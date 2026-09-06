@@ -1159,7 +1159,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         kept separate from API-only recovery guidance so stale guidance never replays as user text.
         """
         from gateway.run import (
-            _auto_continue_freshness_window, _is_fresh_gateway_interruption,
+            _auto_continue_fallback_note, _auto_continue_freshness_window, _is_fresh_gateway_interruption,
             _last_transcript_timestamp, _prepare_resume_pending_message, _uses_telegram_observed_group_context, build_resume_recovery_note,
         )
         ctx = self._ctx
@@ -1220,13 +1220,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             persist_override = persist_override if had_text and persist_override is not None else resumed_persist
         elif trailing_tool_run_has_receipt(agent_history) and interruption_is_fresh:
             persist_override = persist_override if persist_override is not None else ctx.message
-            ctx.message = (
-                "[System note: A new message has arrived. The conversation "
-                "history contains pending tool outputs from an interrupted turn. "
-                "IGNORE those pending results. Address the user's NEW message "
-                "below FIRST. Do NOT re-execute old tool calls from the history.]\n\n"
-                + (ctx.message or "")
-            )
+            ctx.message = _auto_continue_fallback_note() + "\n\n" + (ctx.message or "")
         self._prepend_pending_note("_pending_skills_reload_notes")
         if api_text is not None:
             persist_override = clean_text  # recovery wording is API-only too, never the stored row

@@ -14,7 +14,9 @@ import re
 from functools import partial
 from typing import Any, Callable, Iterable, NamedTuple
 
-from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row
+from agent.agent_runtime_helpers_placeholders import (
+    _HUD_INTERRUPTED_PLACEHOLDER, _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row, interrupted_placeholder,
+)
 from agent.message_metadata import DB_ROW_SNAPSHOT
 from agent.vision_message_prep import _provider_model_key, _reset_computer_use_dedup
 from session_rules.turns import _tc_field, coalesce_tool_call_id
@@ -313,7 +315,8 @@ def close_interrupted_tool_sequence(messages: list, final_response: Any = None, 
     from agent.message_metadata import append_message
 
     stripped = text.strip()
-    if not stripped or stripped == _INTERRUPTED_PLACEHOLDER:
+    if not stripped or stripped in (_INTERRUPTED_PLACEHOLDER, _HUD_INTERRUPTED_PLACEHOLDER,
+                                    "[Interrupt // stopped before completion]", interrupted_placeholder().strip()):
         row = hidden_interrupt_placeholder_row()
     else:
         row = {"role": "assistant", "content": stripped}

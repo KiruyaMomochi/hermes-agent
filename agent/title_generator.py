@@ -20,7 +20,9 @@ from typing import Any, Callable, Optional
 from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from session_rules.turns import flatten_message_text
+from session_rules.turns import (
+    HUD_NOTICE_PREFIXES, MODEL_SWITCH_PREFIXES, flatten_message_text, is_recovery_nudge, without_merged_notices,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,14 +161,8 @@ _CONTROL_WRAPPERS = tuple(
 # Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.
 _MACHINE_PREFIXES = (
     "[CONTEXT COMPACTION", LEGACY_SUMMARY_PREFIX, "[Runtime note:", "[System note:", "[SYSTEM]",
-    # tui_gateway.server._MODEL_SWITCH_MARKER_PREFIX (keep in sync); persisted as role="user" because
-    # strict providers reject a non-first system message.
-    # Model-switch marker from tui_gateway.server._append_model_switch_marker. It is persisted with
-    # role="user" (strict OpenAI-compatible providers reject a system message that is not first — #48338),
-    # so without this entry it looks like a real opening turn: switching models before the first real
-    # message titled the session "[System: The active model for this chat has…" instead of the user's actual
-    # question.
-    "[System: The active model for this chat has changed to ",
+    # Keep the old [System: …] exception narrow: users can also write their own bracketed notes.
+    "[SYSTEM NOTICE", *HUD_NOTICE_PREFIXES, *MODEL_SWITCH_PREFIXES,
 )
 
 
@@ -321,6 +317,7 @@ def _summarize_user_message(user_message: str) -> str:
     """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
     if not user_message:
         return ""
+    user_message = without_merged_notices(user_message)
     described = None
     try:
         from session_rules.turns import describe_skill_invocation
@@ -358,7 +355,14 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
 
 def is_titleable_user_message(user_message: str, title_preview: str | None = None) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
+    from tools.notice_text import notice_prefixes
+    if not isinstance(user_message, str):
+        return False
+    user_message = without_merged_notices(user_message)
+    machine_prefixes = (*_MACHINE_PREFIXES, *notice_prefixes())
+    return (bool(user_message.strip())
+            and not user_message.lstrip().startswith(machine_prefixes)
+            and not is_recovery_nudge(user_message.strip())
             and bool(_summarize_user_message(user_message).strip())
             # An attachment-only opener (manual attach, no paste preview) is a
             # file drop, not a request: deriving its "title" from the message

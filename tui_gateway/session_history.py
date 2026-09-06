@@ -47,7 +47,8 @@ def _build_image_ref_message(user_text: str, image_paths: list[str]) -> str:
     text = user_text or ""
     if prefix:
         return f"{prefix}\n\n{text}" if text else prefix
-    return text or "What do you see in this image?"
+    from agent.prompt_builder import IMAGE_ONLY_CAPTION
+    return text or IMAGE_ONLY_CAPTION
 
 
 def _build_persist_message_with_image_refs(user_text: str, image_paths: list[str]) -> str:
@@ -215,7 +216,8 @@ def _user_image_display_text(content: Any) -> str | None:
     from agent.context_references import format_reference_value
     if "\n\n[Image attached at: " in text:
         caption, hints = text.split("\n\n[Image attached at: ", 1)
-        if not caption or caption == "What do you see in this image?":
+        from agent.prompt_builder import IMAGE_ONLY_CAPTION
+        if not caption or caption == IMAGE_ONLY_CAPTION:
             return None
         hints, placeholders = _strip_trailing_screenshot_placeholders(hints)
         raw_matches = [_IMAGE_HINT_RE.fullmatch(line) for line in ("[Image attached at: " + hints).split("\n")]
@@ -285,14 +287,9 @@ def _is_text_only_busy_payload(content: Any) -> bool:
 
 
 def _is_display_hidden_marker(role: str | None, text: str) -> bool:
-    """Gateway notices (model-switch, personality) persist as role=user ``[System: …]`` rows so strict providers
-    accept them mid-history; they must never render as a user bubble. Filtering in this one projection hides
-    them everywhere (raw marker stays in ``session["history"]``) and keeps the desktop's user ordinals stable.
-
-    It also removes the stored marker from the payload the desktop reconciles against, so it can no longer
-    shift user-message ordinals and duplicate the optimistic prompt (#67603).
-    """
-    return role == "user" and text.lstrip().startswith("[System:")
+    """Untyped gateway notices are not user bubbles and must not shift rewind ordinals."""
+    from session_rules.turns import is_system_notice_text
+    return role == "user" and is_system_notice_text(text)
 
 
 def _skill_scaffold_projection(content_text: str) -> str:
@@ -315,11 +312,6 @@ def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
         return text
 
 
-# Opening of the crash-recovery note synthesized by _auto_continue_note; matched (not just built) for
-# rows persisted before display typing existed and for the messaging gateway's twin note.
-_AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn was interrupted mid-run"
-
-
 def _legacy_display_kind(role: str, text: str) -> str | None:
     """Display type of a synthetic row persisted untyped: new rows are typed at turn start (``persist_user_display_kind``);
     this prefix sniff migrates rows already on disk (a turn killed mid-run never reached the stamp)."""
@@ -328,7 +320,8 @@ def _legacy_display_kind(role: str, text: str) -> str | None:
 
     if failed_turn := untyped_failed_turn_display_kind(role, text):
         return failed_turn
-    return "auto_continue" if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX) else None
+    from session_rules.turns import is_auto_continue_note
+    return "auto_continue" if role == "user" and is_auto_continue_note(text) else None
 
 
 _HISTORY_ASSISTANT_DETAIL_KEYS = (
@@ -354,10 +347,16 @@ def _remember_tool_call_args(tool_calls: list, tool_call_args: dict) -> None:
 
 
 def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
+    from agent.history_commentary import _owning_home
+    with _owning_home(profile_home):
+        return _project_history_messages(history, profile_home=profile_home, image_urls=image_urls)
+
+
+def _project_history_messages(history: list[dict], *, profile_home, image_urls: bool) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
-    from session_rules.turns import withheld_prompt_text
+    from session_rules.turns import withheld_prompt_text, without_merged_notices
     from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
     messages = []
@@ -373,7 +372,7 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             continue
         if role == "assistant" and m.get("tool_calls"):
             _remember_tool_call_args(m["tool_calls"], tool_call_args)
-        # display_kind="hidden": model-facing scaffolding the "[System:" sniff does not catch (a held
+        # display_kind="hidden": model-facing scaffolding with no reserved opener (a held
         # turn's commentary too: its tool rows still render, labelled from the calls read above).
         if m.get("display_kind") == "hidden":
             continue
@@ -382,7 +381,10 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             content_text = _user_image_display_text(m.get("content"))
         if content_text is None:
             content_text = _coerce_message_text(m.get("content"), image_urls=image_urls)
-        if _is_display_hidden_marker(role, content_text):
+        if role == "user" and not m.get("display_kind"):
+            content_text = without_merged_notices(content_text)
+        display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
+        if not display_kind and _is_display_hidden_marker(role, content_text):
             continue
         if role == "user":
             content_text = _DISCORD_TRIGGERING_NOTE_RE.sub(r"\1", content_text)
@@ -429,7 +431,6 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if role == "assistant":
             msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
         # Display-only timeline metadata (model switches, delegation events).
-        display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
         if display_kind:
             msg["display_kind"] = display_kind
         if m.get("display_metadata"):

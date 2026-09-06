@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.error_classifier import FailoverReason
+from agent.kanban_stop import KANBAN_HANDOFF_GUIDANCE
 
 logger = logging.getLogger(__name__)
 
@@ -296,27 +297,21 @@ def build_recovery_nudge(result: Any, *, attempt: int, max_attempts: int,
                          task_id: Optional[str] = None) -> str:
     """The synthetic user turn sent after a failed worker turn.
 
-    Mirrors the stop-nudge contract (agent/kanban_stop.py): plain text is not a
-    terminal state; the worker must finish with ``kanban_complete`` /
-    ``kanban_block``. Emphasises "same session, do not start over" so the model
-    reuses everything it already read/wrote instead of re-doing the work.
+    Resume the existing session without repeating side effects, then use the
+    same board handoff as the stop guard (including review transitions).
     """
     error = ""
     if isinstance(result, dict):
         error = _truncate(str(result.get("error") or result.get("final_response") or ""))
     task_id = _resolve_task_id(task_id) or "this task"
-    return (
-        "[System: the previous turn ended UNFINISHED — the API call failed after "
-        f"all retries and the turn was interrupted (recovery attempt {attempt}/{max_attempts}). "
-        f"Error: {error or 'provider stream failure'}.\n\n"
-        f"Task `{task_id}` is still `running`. This is the SAME session, with your full "
-        "context — nothing you already read, wrote, or computed is lost. Do NOT start over.\n\n"
-        "Do this immediately:\n"
-        "1. If the interrupted turn was mid tool-call, re-check the on-disk state of "
-        "whatever it was writing before continuing (the action may not have executed).\n"
-        "2. Continue the task from where it stopped and finish any remaining deliverable.\n"
-        "3. End with a terminal `kanban_complete(summary=..., artifacts=[...])` if the work "
-        "is done, or `kanban_block(reason=...)` if you are blocked.]"
+    from tools.notice_text import render_notice
+    return render_notice(
+        "kanban.recovery_nudge",
+        attempt=attempt,
+        max_attempts=max_attempts,
+        error=error or "provider stream failure",
+        task_id=task_id,
+        handoff_guidance=KANBAN_HANDOFF_GUIDANCE,
     )
 
 

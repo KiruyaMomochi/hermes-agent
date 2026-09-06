@@ -80,7 +80,7 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
 
 def _kanban_stop_nudge(agent, messages) -> Optional[str]:
     """Workers must end with a terminal board tool (kanban_complete / kanban_block /
-    kanban_request_review / kanban_request_changes); a narrated stop is recorded
+    kanban_schedule / kanban_request_review / kanban_request_changes); a narrated stop is recorded
     as protocol_violation, so nudge once or twice first."""
     try:
         from agent.kanban_stop import build_kanban_stop_nudge
@@ -113,9 +113,8 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
     if not notes:
         return None
     body = "\n\n".join(text for _path, text in notes)
-    return ("[System note: the language server reported problems in files you edited this turn, after "
-            "those tool results had returned. Fix them if they are real, then give your final answer.]\n\n"
-            + body)
+    from tools.notice_text import render_notice
+    return render_notice("lsp.late_diagnostics", body=body)
 
 
 def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:

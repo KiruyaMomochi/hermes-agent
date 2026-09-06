@@ -4,8 +4,8 @@
 from __future__ import annotations
 import json
 from typing import Any, Iterable
-from session_rules.turns import _STEER_MARKER_LEAD, MODEL_ONLY_DISPLAY_METADATA_KEY, STEER_DISPLAY_KIND, message_uid_or_none
-from persistence.sqlite._schema_ddl import _sql_json_extract
+from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY, STEER_DISPLAY_KIND, message_uid_or_none, steer_marker_leads
+from persistence.sqlite._schema_ddl import _sql_json_extract, _sql_literal
 
 
 _ORIGINAL_VISIBLE_SQL = (
@@ -47,9 +47,13 @@ def display_copy_order_sql(alias: str) -> str:
     """ORDER BY that puts the row shown for a display slot first among its *alias* rows: the live copy, then
     the newest. A steer row whose content holds the turn's prompt (its words are only in the ``api_content``
     sidecar) comes after every other row: one stored before its sidecar was keyed shares the prompt's slot and
-    never stands for it. The marker's lead is ASCII, so it reads the same in a JSON-encoded parts list."""
-    return (f"CASE WHEN {alias}.display_kind = '{STEER_DISPLAY_KIND}' "
-            f"THEN instr(COALESCE({alias}.content, ''), '{_STEER_MARKER_LEAD}') = 0 ELSE 0 END, "
+    never stands for it. Check both plain and JSON-encoded markers."""
+    # This ORDER BY fragment has no parameter bindings; never interpolate profile text as SQL.
+    leads = dict.fromkeys(value for lead in steer_marker_leads()
+                          for value in (lead, json.dumps(lead)[1:-1], json.dumps(lead, ensure_ascii=False)[1:-1]))
+    missing = " AND ".join(f"instr(COALESCE({alias}.content, ''), {_sql_literal(lead)}) = 0"
+                           for lead in leads)
+    return (f"CASE WHEN {alias}.display_kind = '{STEER_DISPLAY_KIND}' THEN {missing} ELSE 0 END, "
             f"{alias}.active DESC, {alias}.id DESC")
 
 
