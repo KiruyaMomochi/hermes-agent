@@ -14,6 +14,7 @@ from typing import Any
 
 from agent.message_metadata import MERGED_TURN_PREFIX
 from gateway.message_timestamps import strip_leading_message_timestamps
+from tools.notice_text import notice_prefixes
 from tools.todo_tool import TODO_INJECTION_FOOTER, TODO_INJECTION_HEADER
 
 _SYNTHETIC_USER_PREFIXES = (
@@ -50,7 +51,8 @@ def is_user_role_scaffolding(message: dict) -> bool:
     if has_scaffolding_flag(message):
         return True
     text = _message_text(message).strip()
-    return text.startswith(_SYNTHETIC_USER_PREFIXES) or _TODO_HEADER_LINE.match(text) is not None
+    return (text.startswith(_SYNTHETIC_USER_PREFIXES + notice_prefixes("process"))
+            or _TODO_HEADER_LINE.match(text) is not None)
 
 
 # A footer closes the block only on a line of its own, and ``close_todo_snapshot`` indents any such

@@ -11,7 +11,8 @@ from persistence.sqlite.conversation._store.rules import (
     AUTO_LOAD_SCAFFOLD_SQL_LIKE, EPOCH_MAX, EPOCH_MIN, SKILL_SCAFFOLD_SQL_LIKE,
 )
 from session_rules.turns import (
-    LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER,
+    CUSTOM_SUMMARY_PREFIX_END, CUSTOM_SUMMARY_PREFIX_START, LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT,
+    SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
 )
 
@@ -71,14 +72,22 @@ _PREVIEW_LONG_FORM_PREFIX = SUMMARY_PREFIX.split("Do NOT answer", 1)[0]
 _PREVIEW_SUMMARY_PREFIXES = (_PREVIEW_LONG_FORM_PREFIX, LEGACY_SUMMARY_PREFIX)
 
 
-_PREVIEW_STANDALONE_SUMMARY_SQL = _sql_starts_with("m.content", _PREVIEW_SUMMARY_PREFIXES)
+def _sql_summary_prefix(expression: str) -> str:
+    return (
+        f"({_sql_starts_with(expression, _PREVIEW_SUMMARY_PREFIXES)} OR "
+        f"({_sql_starts_with(expression, (CUSTOM_SUMMARY_PREFIX_START,))} "
+        f"AND INSTR({expression}, {_sql_literal(CUSTOM_SUMMARY_PREFIX_END)}) > 0))"
+    )
+
+
+_PREVIEW_STANDALONE_SUMMARY_SQL = _sql_summary_prefix("m.content")
 
 
 _PREVIEW_MERGED_AFTER_SQL = _sql_after_marker(_MERGED_SUMMARY_DELIMITER)
 
 
 _PREVIEW_MERGED_SUMMARY_SQL = (f"(INSTR(m.content, {_sql_literal(_MERGED_SUMMARY_DELIMITER)}) > 0"
-    f" AND {_sql_starts_with(_PREVIEW_MERGED_AFTER_SQL, _PREVIEW_SUMMARY_PREFIXES)})")
+    f" AND {_sql_summary_prefix(_PREVIEW_MERGED_AFTER_SQL)})")
 
 
 _PREVIEW_MERGED_PRIOR_SQL = _sql_trim_whitespace(

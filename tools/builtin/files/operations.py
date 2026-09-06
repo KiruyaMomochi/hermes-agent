@@ -1015,9 +1015,12 @@ class ShellFileOperations(FileOperations):
         hint_parts = [f"Transcoded from {encoding.upper()} to UTF-8 for display. "
                       "Text edits via patch/write_file would re-encode as UTF-8."]
         if truncated:
+            from tools.prompt_text import tool_text
             hint_parts.append(
-                f"Use offset={end_line + 1} to continue reading "
-                f"(showing {offset}-{end_line} of {total_lines} lines)")
+                tool_text("tool_results.read_file.continue_hint",
+                    "Use offset={next_offset} to continue reading "
+                    "(showing {offset}-{end_line} of {total_lines} lines)").format(
+                        next_offset=end_line + 1, offset=offset, end_line=end_line, total_lines=total_lines))
         numbered, truncated_lines = self._number_lines(page_lines, offset)
         return ReadResult(
             content=numbered, total_lines=total_lines,
@@ -1345,7 +1348,10 @@ class ShellFileOperations(FileOperations):
         truncated = total_lines > end_line
         hint = None
         if truncated:
-            hint = f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
+            from tools.prompt_text import tool_text
+            hint = tool_text("tool_results.read_file.continue_hint",
+                "Use offset={next_offset} to continue reading (showing {offset}-{end_line} of {total_lines} lines)").format(
+                    next_offset=end_line + 1, offset=offset, end_line=end_line, total_lines=total_lines)
 
         # ``cut`` always newline-terminates, so a file without a trailing newline
         # would grow a phantom empty last line; strip it when the last byte says so.

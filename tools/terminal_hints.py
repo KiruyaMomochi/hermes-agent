@@ -167,15 +167,19 @@ def annotate_masked_success(command: str, output: str) -> Optional[str]:
     if not cmd or not window or _first_token(cmd) in _READONLY_HEADS:
         return None
     if _FAILURE_SHAPES.search(window):
-        for rx, note in _MASKING_SHAPES:
+        from tools.prompt_text import tool_text
+        keys = ("pipeline_masked_success", "fallback_masked_success")
+        for key, (rx, note) in zip(keys, _MASKING_SHAPES):
             if rx.search(cmd):
-                return note
+                return tool_text(f"tool_results.terminal.{key}", note)
     # A trailing successful command can hide the runner's status without a
     # pipeline. Keep both scans bounded; progress can push the footer past the head.
     if (re.search(r"(?:^|[\s/'\"])run_tests(?:\.sh|_parallel\.py)(?=[\s'\";&|)]|$)", cmd)
             and (_RUNNER_FAILURE.search(window) or _RUNNER_FAILURE.search(output[-_SCAN_CHARS:]))):
-        return ("The test runner reported failed files despite shell exit_code 0. Check the failed-file "
-                "summary before treating this as a pass; run the tests separately if needed.")
+        from tools.prompt_text import tool_text
+        return tool_text("tool_results.terminal.runner_masked_success", (
+            "The test runner reported failed files despite shell exit_code 0. Check the failed-file "
+            "summary before treating this as a pass; run the tests separately if needed."))
     return None
 
 
