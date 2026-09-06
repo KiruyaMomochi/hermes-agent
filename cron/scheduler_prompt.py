@@ -15,6 +15,7 @@ from hermes_time import now as _hermes_now
 from typing import Optional
 
 from cron.scheduler_failure_copy import script_failure_summary
+from tools.registry import prompt_override
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
@@ -372,7 +373,13 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    hint = prompt_override("CRON_SYSTEM_HINT")
+    if isinstance(hint, str):
+        if hint and not hint.endswith("\n"):
+            hint += "\n"
+    else:
+        hint = _CRON_HINT
+    prompt = hint + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(

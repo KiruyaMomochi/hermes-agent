@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import re
+from tools.notice_text import notice_prefixes
 from contextlib import contextmanager
 from itertools import takewhile
 from session_rules.turns import (
@@ -56,6 +57,8 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
             part if isinstance(part, str) else part.get("text", "")
             for part in content if isinstance(part, (str, dict)))
     if not isinstance(content, str):
+        return ""
+    if content.lstrip().startswith(notice_prefixes()):
         return ""
     text = " ".join(content.split())
     if not text or _SYNTHETIC_PROMPT.match(text):

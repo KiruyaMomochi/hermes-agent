@@ -486,6 +486,9 @@ INFLIGHT_TASK_RESTATEMENT = "compaction_inflight_task_restatement"
 # after it (#132934), defeating the byte-exact match; the classifier falls back to a
 # marker + compaction-vocabulary check so those rows still classify as handoffs.
 _HANDOFF_MARKER_PREFIX = "[CONTEXT COMPACTION — REFERENCE ONLY]"
+# Stable framing keeps profile-local prose recognizable after resume or a profile change.
+CUSTOM_SUMMARY_PREFIX_START = "[CONTEXT COMPACTION]\n"
+CUSTOM_SUMMARY_PREFIX_END = "\n[/CONTEXT COMPACTION]"
 # Opening window the confirmation tokens must land in, and the tokens themselves.
 _PARAPHRASED_HANDOFF_WINDOW = 400
 _PARAPHRASED_HANDOFF_TOKENS = ("compacted", "handoff")
@@ -585,6 +588,8 @@ def _starts_with_summary_prefix(text: str, paraphrased: bool = False) -> bool:
     """Return True if *text* begins with any known handoff prefix, or (when
     *paraphrased*) with the bracketed compaction marker followed by compaction
     vocabulary in the opening window (model-paraphrased handoff, #132934)."""
+    if text.startswith(CUSTOM_SUMMARY_PREFIX_START) and CUSTOM_SUMMARY_PREFIX_END in text:
+        return True
     if text.startswith((
         SUMMARY_PREFIX,
         LEGACY_SUMMARY_PREFIX,
