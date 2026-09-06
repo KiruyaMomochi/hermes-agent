@@ -40,6 +40,7 @@ from agent.context_compressor_sampling import SummaryInputSamplingMixin
 from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _today_for_prompt
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.delegation_context import is_delegated_child_process_context
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -60,7 +61,9 @@ from persistence.core.errors import PersistenceError
 from tools.todo_tool import TODO_INJECTION_HEADER
 from tools.patch_parser import patch_shape
 from tools.results import strip_archive_list
+from tools.registry import prompt_override
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, user_originated_turn_view
+from tools.notice_text import notice_prefixes
 from session_rules.turns import (
     _BACKGROUND_PROCESS_NOTIFICATION_PREFIX,
     _DB_PERSISTED_MARKER,
@@ -869,7 +872,7 @@ def _synthetic_user_row(content: str) -> bool:
     """True for scaffolding user rows that carry no real user words."""
     if not isinstance(content, str) or not content.strip():
         return True
-    return content.lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
+    return content.lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES + notice_prefixes())
 
 
 def _typed_user_text(content: str) -> str:
@@ -2680,9 +2683,13 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, side_agent: bool = False,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
+        # Pin the owning profile's wording at init; never inherit main-persona voice into children.
+        self._summarizer_preamble_addition = (
+            prompt_override("COMPACTION_SUMMARIZER_PREAMBLE") or ""
+        ) if not side_agent and not is_delegated_child_process_context() else ""
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
         # Per-model context_length overrides live in custom_providers; without them deferred
@@ -2739,21 +2746,13 @@ class ContextCompressor(
         self._micro_compact_every_n_turns: int = 1
         # Deferred: get_model_context_length() may issue a sync HTTP probe that must not block construction.
         # Floor and cap are applied on first resolution (see _resolve_context_length / threshold_tokens).
-        # The small-context threshold floor and the absolute threshold cap both need the resolved window, so
-        # they are applied on first resolution (see _resolve_context_length / the threshold_tokens property)
-        # instead of here. update_model() re-derives the floor for a new window from
-        # _config_threshold_percent (the raw config value snapshotted above), so switching small -> large
-        # correctly drops back to the configured value. See #32221.
+        # update_model() re-derives the floor from _config_threshold_percent on model switches (#32221).
         self._config_context_length = config_context_length
         self._configured_threshold_percent = self.threshold_percent
         self._resolved_context_length: int | None = None
         self._threshold_tokens = self._tail_token_budget = self._max_summary_tokens = None
         self.compression_count = 0
         # The init log reports resolved budgets; emit it on first resolution to keep construction non-blocking.
-        # The "initialized" log reports resolved token budgets, which would force the deferred
-        # get_model_context_length() probe to run inside __init__ and re-introduce the exact synchronous
-        # blocking this change removes (#32221). Emit it on first context-length resolution instead so
-        # construction stays non-blocking on every path (not just quiet).
         self._log_init_summary = not quiet_mode
         self._context_probed = False  # True after a step-down from context error
         self.last_prompt_tokens = self.last_completion_tokens = 0
@@ -3643,6 +3642,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "summary — replace any that appear with [REDACTED]. Note that credentials were present, but do "
             "not preserve their values."
         )
+        if has_user_turn and getattr(self, "_summarizer_preamble_addition", ""):
+            _summarizer_preamble += "\n\n" + self._summarizer_preamble_addition
         # Lean mode folds the session log into this SAME single request (one aux call).
         _session_log_section = _LEAN_SESSION_LOG_SECTION if getattr(self, "tail_mode", "lean") == "lean" else ""
         _template_sections = self._summary_template_sections(_section, summary_budget, _session_log_section)
@@ -3930,8 +3931,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
             _LENGTH_CONTINUATION_OUTPUT_LIMIT,
         } or text.startswith((
-            _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, TODO_INJECTION_HEADER + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
-        ))
+            TODO_INJECTION_HEADER + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
+        ) + notice_prefixes("process"))
 
     @staticmethod
     def _validate_summary_user_provenance(summary: str, has_user_turn: bool) -> None:

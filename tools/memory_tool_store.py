@@ -18,10 +18,38 @@ from approval.threat_patterns import first_threat_message as _first_threat_messa
 
 logger = logging.getLogger("tools.memory_tool")
 
-# Block header prefixes rendered by _render_block; agent/conversation_compression.py
-# matches them to detect a leftover block for an emptied target — keep in lockstep.
+# Upstream defaults. Compression rebuilds the prompt rather than matching titles.
 MEMORY_BLOCK_HEADERS = {
     "memory": "MEMORY (your personal notes)", "user": "USER PROFILE (who the user is)"}
+
+
+def get_memory_block_headers() -> dict[str, str]:
+    """Resolve profile-local titles; explicit null/empty removes only the title.
+
+    Use the shared path/mtime/size cache, not import-time state, so profile switches
+    and compaction rebuilds see current overrides without mutating the defaults.
+    """
+    from tools.registry import _prompt_override_data
+
+    overrides = _prompt_override_data().get("MEMORY_BLOCK_HEADERS")
+    headers = dict(MEMORY_BLOCK_HEADERS)
+    if isinstance(overrides, dict):
+        for target in headers:
+            if target in overrides:
+                value = overrides[target]
+                if value is None or isinstance(value, str):
+                    headers[target] = value if value is not None else ""
+    return headers
+
+
+def get_memory_block_order() -> list[str]:
+    """Only reorder the two built-in blocks; never omit or duplicate a store."""
+    from tools.registry import _prompt_override_data
+
+    order = _prompt_override_data().get("MEMORY_BLOCK_ORDER")
+    if order == ["user", "memory"]:
+        return ["user", "memory"]
+    return ["memory", "user"]
 
 ENTRY_DELIMITER = "\n§\n"
 
@@ -339,7 +367,7 @@ class MemoryStore:
 
     def _usage_pct(self, target: str, current: int) -> str:
         limit = self._char_limit(target)
-        return f"{min(100, int((current / limit) * 100)) if limit > 0 else 0}% — {current:,}/{limit:,} chars"
+        return f"{min(100, int((current / limit) * 100)) if limit > 0 else 0}%, {current:,}/{limit:,} chars"
 
     def _failure_with_entries(self, target: str, message: str) -> dict[str, Any]:
         """Over-budget consolidation failure carrying the live entries so the model can consolidate."""
@@ -690,12 +718,15 @@ class MemoryStore:
                 "note": "Write saved. This update is complete — do not repeat it."}
 
     def _render_block(self, target: str, entries: list[str]) -> str:
-        """System prompt block: header + usage indicator + entries ("" when empty)."""
+        """System prompt block: XML fence + header/usage line + entries ("" when empty)."""
         if not entries:
             return ""
-        content, sep = ENTRY_DELIMITER.join(entries), "═" * 46
-        title = MEMORY_BLOCK_HEADERS["user" if target == "user" else "memory"]
-        return f"{sep}\n{title} [{self._usage_pct(target, len(content))}]\n{sep}\n{content}"
+        tag = "user_profile" if target == "user" else "memory"
+        content = ENTRY_DELIMITER.join(entries)
+        title = get_memory_block_headers()["user" if target == "user" else "memory"]
+        usage = f"[{self._usage_pct(target, len(content))}]"
+        header = f"{title} {usage}" if title else usage
+        return f"<{tag}>\n{header}\n{content}\n</{tag}>"
 
     @staticmethod
     def _read_raw_checked(path: Path) -> tuple[str, bool]:
