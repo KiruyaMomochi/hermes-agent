@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from gateway.message_timestamps import render_user_content_with_timestamp
+from gateway.message_timestamps import inbound_timestamp_prefix
 from gateway.run import _build_gateway_agent_history, _select_cached_agent_history
 from tests.fixtures.storage_read import conversation
 
@@ -20,8 +20,25 @@ NOTE = "[System note: Your previous turn was interrupted. Continue the old task.
 def _render(text, timestamp=STAMP):
     from hermes_time import get_timezone
 
-    return render_user_content_with_timestamp(text, timestamp, tz=get_timezone())
+    prefix = inbound_timestamp_prefix(timestamp, tz=get_timezone())
+    return f"{prefix} {text}"
 
+
+def test_compact_user_timestamps_keep_sidecar_only_assistant_turn():
+    replay, _ = _build_gateway_agent_history(
+        [
+            {"role": "user", "content": "first", "timestamp": STAMP},
+            {"role": "assistant", "content": "", "api_content": "sidecar answer"},
+            {"role": "user", "content": "later", "timestamp": STAMP + 120},
+        ],
+        inject_timestamps=True,
+    )
+
+    assert replay[0]["content"].startswith("[2026-")
+    assert replay[1] == {"role": "assistant", "content": "", "api_content": "sidecar answer"}
+    assert replay[2]["content"].startswith("[")
+    assert not replay[2]["content"].startswith("[2026-")
+    assert replay[2]["content"].endswith(" later")
 
 
 @pytest.mark.parametrize("timestamps", [False, True])
@@ -42,6 +59,17 @@ def test_recovery_cleanup_never_restores_a_sidecar(timestamps, embedded, real_te
         assert "System note:" not in replay[0]["content"]
         expected_timestamp = STAMP if embedded else STAMP + 100
         assert replay[0]["content"] == (_render(real_text, expected_timestamp) if timestamps else real_text)
+
+
+@pytest.mark.parametrize("old_stamp", ["", "[2026-08-20T12:00:00+00:00] "])
+def test_compact_timestamps_preserve_leading_vision_note_sidecar(old_stamp):
+    vision_body = "[The user sent an image. Description: a red bird]\n\nlook at this"
+    replay, _ = _build_gateway_agent_history(
+        [{"role": "user", "content": "look at this\n@image:/cache/bird.png",
+          "api_content": old_stamp + vision_body, "timestamp": STAMP}],
+        inject_timestamps=True,
+    )
+    assert replay[0]["api_content"] == _render(vision_body)
 
 
 @pytest.fixture

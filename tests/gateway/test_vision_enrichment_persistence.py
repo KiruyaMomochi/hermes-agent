@@ -166,12 +166,12 @@ async def test_stored_row_is_clean_and_sidecar_replays_byte_identical(
 
 def test_an_image_sidecar_sent_without_the_row_stamp_is_restamped_not_dropped():
     """Turned on after the turn, or another stamp: the description stays, under the row's own stamp."""
-    from gateway.message_timestamps import format_message_timestamp, render_user_content_with_timestamp
+    from gateway.message_timestamps import inbound_timestamp_prefix, render_user_content_with_timestamp
     from hermes_time import get_timezone
     note = "[The user sent an image~ Here's what I can see:\nA red bicycle.]"
     row = {"role": "user", "content": "caption\n@image:/x.png", "timestamp": STAMP,
            "api_content": f"{note}\n\ncaption"}
-    stamp = format_message_timestamp(STAMP, tz=get_timezone())
+    stamp = inbound_timestamp_prefix(STAMP, tz=get_timezone())
     other = dict(row, api_content=render_user_content_with_timestamp(row["api_content"], STAMP - 3600, tz=UTC))
     no_ref = dict(row, content="caption")  # a relay URL that was never localized gets no @image: ref
     for stored in (row, other, no_ref):
@@ -210,11 +210,11 @@ async def test_queued_follow_up_keeps_the_description_on_stamped_replay(monkeypa
     make_agent, _captured, db, sid = chat_agent
     assert make_agent().run_conversation(message, conversation_history=[], task_id="t1",
                                          persist_user_message=durable_user_text(event, message))["completed"]
-    from gateway.message_timestamps import format_message_timestamp
+    from gateway.message_timestamps import inbound_timestamp_prefix
     from hermes_time import get_timezone
     rows = conversation(db, sid)
     replay, _ = _build_gateway_agent_history(rows, inject_timestamps=True)
-    stamp = format_message_timestamp(next(r for r in rows if r["role"] == "user")["timestamp"], tz=get_timezone())
+    stamp = inbound_timestamp_prefix(next(r for r in rows if r["role"] == "user")["timestamp"], tz=get_timezone())
     assert "A red bicycle against a brick wall." in message
     assert replay[0]["api_content"] == f"{stamp} {message}"
 
