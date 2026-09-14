@@ -17,6 +17,7 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 ANTHROPIC = ("anthropic", "https://api.anthropic.com")
 NOUS = ("nous", "https://inference-api.nousresearch.com/v1/messages")
 OPENROUTER = ("openrouter", "https://openrouter.ai/api/v1")
+PROXY = ("custom", "https://relay.example.test/anthropic")
 KIMI = ("anthropic", "https://api.kimi.com/coding")
 
 
@@ -175,42 +176,54 @@ def _assistant_text_blocks(wire):
 
 def _reject_signatures(agent, history):
     """Drive production signature-rejection recovery; the canonical history is never mutated."""
-    from agent.error_classifier import FailoverReason
+    import anthropic
+    import httpx
+
+    from agent.error_classifier import FailoverReason, classify_api_error
     from agent.turn_recovery import _recover_format_errors
     from agent.turn_retry_state import TurnRetryState
 
     before, request, retry = copy.deepcopy(history), copy.deepcopy(history), TurnRetryState()
+    response = httpx.Response(400, request=httpx.Request("POST", agent.base_url))
+    error = anthropic.BadRequestError(
+        "Invalid signature in thinking block", response=response,
+        body={"error": {"type": "invalid_request_error", "message": "Invalid signature in thinking block"}},
+    )
+    classification = classify_api_error(error, provider=agent.provider, model=agent.model)
+    assert classification.reason == FailoverReason.thinking_signature
     assert _recover_format_errors(
-        agent, RuntimeError("Invalid signature in thinking block"),
-        SimpleNamespace(reason=FailoverReason.thinking_signature), retry, history, request,
+        agent, error, classification, retry, history, request,
     )
     assert retry.thinking_sig_retry_attempted and history == before
-    assert not _thinking_blocks(convert_messages_to_anthropic(request, model=agent.model)[1])
+    assert not _thinking_blocks(convert_messages_to_anthropic(request, base_url=agent.base_url, model=agent.model)[1])
 
 
-_PRESERVED = [
-    ("claude-opus-4-4", False), ("claude-opus-4-5", True), ("claude-opus-4-6", True),
-    ("claude-sonnet-4-5", False), ("claude-sonnet-4-6", True), ("claude-haiku-4-5", False),
-    ("claude-opus-4-20250514", False), ("claude-sonnet-4-20250514", False),
-    ("claude-opus-4-5-20251101", True), ("claude-opus-4-6-20250414", True),
-    ("claude-sonnet-4-5-20250929", False), ("claude-opus-5", True), ("claude-sonnet-5-5", True),
-    ("claude-fable-5-1", True), ("claude-mythos-5", True), ("claude-mythos-preview", True),
-    # Future ids keep by default; known last-turn-only generations and non-Claude ids do not.
-    ("claude-fable-5-2", True), ("claude-mythos-6", True), ("claude-newfamily-7", True),
-    ("claude-haiku-5", False), ("claude-3-7-sonnet-20250219", False), ("claude-sonnet-4", False),
-    ("hermes-4-405b", False),
+_MODELS = [
+    "claude-opus-4-4", "claude-opus-4-5", "claude-opus-4-6",
+    "claude-sonnet-4-5", "claude-sonnet-4-6", "claude-haiku-4-5",
+    "claude-opus-4-20250514", "claude-sonnet-4-20250514",
+    "claude-opus-4-5-20251101", "claude-opus-4-6-20250414",
+    "claude-sonnet-4-5-20250929", "claude-opus-5", "claude-sonnet-5-5",
+    "claude-fable-5-1", "claude-mythos-5", "claude-mythos-preview",
+    "claude-fable-5-2", "claude-mythos-6", "claude-newfamily-7",
+    "claude-haiku-5", "claude-3-7-sonnet-20250219", "claude-sonnet-4",
+    "hermes-4-405b",
 ]
 # case -> (model, route, number of growing thinking blocks that must reach the wire)
 _ACCOUNTING_CASES = {
-    **{f"route:{m}": (m, ANTHROPIC, int(p)) for m, p in _PRESERVED},
+    **{f"route:{m}": (m, ANTHROPIC, 1) for m in _MODELS},
     "route:nous": ("claude-opus-4-6", NOUS, 1),
-    "route:openrouter": ("claude-opus-4-6", OPENROUTER, 0),
+    "route:proxy": ("claude-opus-4-6", PROXY, 1),
+    "route:proxy_older_model": ("claude-sonnet-4-5", PROXY, 1),
+    "route:proxy_alias": ("proxy-model-alias", PROXY, 1),
+    "route:openrouter": ("claude-opus-4-6", OPENROUTER, 1),
     "producer": ("claude-opus-4-6", ANTHROPIC, 2),
     "context_selection_clone": ("claude-opus-4-6", ANTHROPIC, 1),
     "usage_anchor": ("claude-opus-4-6", ANTHROPIC, 1),
     "carrier_dedupe": ("claude-opus-4-6", ANTHROPIC, 1),
     "opaque_bytes": ("claude-opus-4-6", ANTHROPIC, 0),
     "rejected": ("claude-opus-4-6", ANTHROPIC, 0),
+    "rejected_proxy": ("proxy-model-alias", PROXY, 0),
     "rejected_unpersisted": ("claude-opus-4-6", ANTHROPIC, 0),
     "reasoning_only": ("claude-opus-4-6", ANTHROPIC, 0),
     "invalid_ordered_then_details": ("claude-opus-4-6", ANTHROPIC, 1),
@@ -223,7 +236,7 @@ _ACCOUNTING_CASES = {
 def test_estimates_charge_exactly_the_thinking_the_wire_replays(tmp_path, monkeypatch, case):
     """Invariant: growing thinking text moves the wire, the preflight estimate, the compressor
     tail walk, and assembled request pressure by the same amount — the full block for every
-    signed historical turn the route replays, nothing for latest-only routes, rejected,
+    signed historical turn the route replays, nothing for rejected,
     storage-only, or opaque (signature/redacted) bytes. A usage anchor still wins pressure."""
     import agent.turn_request_assembly as assembly
     from agent.turn_context import _preflight_request_tokens
@@ -291,13 +304,13 @@ def test_estimates_charge_exactly_the_thinking_the_wire_replays(tmp_path, monkey
         assert stale_thinking_reaches_wire(agent.api_mode, route[0], model, route[1]) is bool(
             replayed_blocks
         )
-        # A formerly-latest turn stays byte-stable when history keeps thinking, else loses it.
+        # A formerly-latest turn stays byte-stable as history grows.
         prefix = history(1)[:-1]
         short = convert_messages_to_anthropic(prefix, base_url=route[1], model=model)[1]
         longer = convert_messages_to_anthropic(
             prefix + _signed_turn("Q3", "A3", "sig_3"), base_url=route[1], model=model
         )[1]
-        assert longer[3] == short[3] if replayed_blocks else not _thinking_blocks([longer[3]])
+        assert longer[3] == short[3]
 
 
 @pytest.mark.parametrize(
@@ -310,8 +323,7 @@ def test_rejected_thinking_never_returns_and_nothing_else_is_suppressed(
 ):
     """Invariant: once Anthropic rejects a signature, every later request in that conversation
     replays exactly the never-rejected signed thinking, whatever lifetime boundary it crosses;
-    the rejection drops the stale usage anchor. Routes Anthropic does not sign for keep their
-    own replay contract."""
+    the rejection drops the stale usage anchor on every Anthropic Messages route."""
     from agent.conversation_compression import _carry_session_state_to_child
 
     db = _session_db(tmp_path, "s1", "s2")
@@ -330,8 +342,7 @@ def test_rejected_thinking_never_returns_and_nothing_else_is_suppressed(
     elif boundary == "carrier":
         rejected = _carrier()
     _reject_signatures(agent, rejected)
-    if boundary != "kimi_route":
-        assert agent._usage_anchor is None
+    assert agent._usage_anchor is None
     reader = agent
 
     if boundary in {"rebuild", "context_selection", "carrier"}:
@@ -361,12 +372,31 @@ def test_rejected_thinking_never_returns_and_nothing_else_is_suppressed(
 
     _, wire = _assemble_and_wire(reader, later)
     replayed = ["sig_kept", "sig_new"]
-    if boundary == "kimi_route":  # one-request repair only; Kimi replays its history as-is
-        replayed = ["sig_rejected_1", "sig_rejected_2"] + replayed
     assert [block.get("signature") for block in _thinking_blocks(wire)] == replayed
     # The rejected carrier's visible answer and tool call still replay; only thinking goes.
     assert ("tool_use" in repr(wire)) is (boundary == "carrier")
     assert "secret chain" not in repr(wire)
+
+
+@pytest.mark.parametrize("carrier", ["reasoning_details", "anthropic_content_blocks", "_anthropic_content_blocks"])
+def test_custom_proxy_signature_recovery_survives_resume(tmp_path, monkeypatch, carrier):
+    """A proxy's signature 400 repairs every carrier and persists suppression, not history edits."""
+    db = _session_db(tmp_path, "s1")
+    _patch_assembly_loop(monkeypatch, _select_canonical_clone)
+    agent = _agent(db, route=PROXY, model="proxy-model-alias")
+    rejected = _carrier()
+    if carrier != "anthropic_content_blocks":
+        rejected[1][carrier] = rejected[1].pop("anthropic_content_blocks")
+    before = copy.deepcopy(rejected)
+    _reject_signatures(agent, rejected)
+    fingerprints = db.sessions.get_model_config_value("s1", "_anthropic_rejected_thinking")
+    assert len(fingerprints) == 2
+    reader = _agent(db, route=PROXY, model=agent.model)
+    later = rejected + _signed_turn("Q2", "A2", "sig_kept") + [{"role": "user", "content": "continue"}]
+    _, wire = _assemble_and_wire(reader, later)
+    assert [b.get("signature") for b in _thinking_blocks(wire)] == ["sig_kept"]
+    assert "tool_use" in repr(wire) and "secret chain" not in repr(wire)
+    assert rejected == before
 
 
 @pytest.mark.parametrize("boundary", ["rebuild", "compression_child"])
@@ -400,13 +430,14 @@ def test_rejected_thinking_is_stored_and_read_through_the_writer_handle(tmp_path
     assert db.sessions.get_model_config_value(agent.session_id, "_anthropic_rejected_thinking")
 
 
-def test_a_resumed_compressor_prices_no_stored_rejected_thinking_in_its_tail(tmp_path):
+@pytest.mark.parametrize("route", [ANTHROPIC, PROXY])
+def test_a_resumed_compressor_prices_no_stored_rejected_thinking_in_its_tail(tmp_path, route):
     """A fresh process on a session whose signatures Anthropic rejected reads the stored rejection
     through the compressor's store handle, so its tail walk charges none of that thinking."""
     db = _session_db(tmp_path, "s1")
-    _reject_signatures(_agent(db), _signed_turn("Q1", "A1", "sig_rejected_1"))
+    _reject_signatures(_agent(db, route=route), _signed_turn("Q1", "A1", "sig_rejected_1"))
     assert db.sessions.get_model_config_value("s1", "_anthropic_rejected_thinking")
-    compressor = _agent(db).context_compressor
+    compressor = _agent(db, route=route).context_compressor
 
     def tail_tokens(size):
         history = _signed_turn("Q1", "A1", "sig_rejected_1", thinking="x" * size)
