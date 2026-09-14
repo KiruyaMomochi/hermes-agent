@@ -4,7 +4,7 @@ Canonical history stays untouched. We persist only fingerprints of rejected opaq
 signature/data values, then filter those blocks from each rebuilt request copy. This is
 needed beyond the immediate retry because context selection and process resume can rebuild
 from canonical history later. The state belongs to one session (and is carried onto its
-compression continuation); it applies only where the upstream signs the blocks.
+compression continuation); it applies to every Anthropic Messages route that replays the blocks.
 
 The fingerprinting is deliberately coarse: one signature 400 marks every signed block in the
 rejected request, so the session falls back to stripping that history (one cache miss, then
@@ -13,8 +13,8 @@ the converted wire, but recovery only sees the pre-conversion ``api_messages``; 
 tool-result folding and same-role merges shift both indexes, so targeting one block from that path
 could suppress a valid block and resend the bad one.
 
-Recovery covers every native model, including last-turn-only ones: their latest turn still carries
-signed blocks in ordered carriers, which the old ``reasoning_details``-only repair left in place.
+Recovery covers every endpoint and model, including custom relays and model aliases: ordered
+carriers still reach the wire, which the old ``reasoning_details``-only repair left in place.
 """
 
 from __future__ import annotations
@@ -43,13 +43,11 @@ def _fingerprint(block: Any) -> str | None:
 
 
 def tracks_rejected_thinking(agent: Any) -> bool:
-    """Signed-replay routes only (Anthropic and its cloud platforms, MiniMax): Kimi, DeepSeek and
-    third-party routes keep their own replay contract and the one-request ``reasoning_details`` repair."""
-    from agent.anthropic_thinking_policy import SIGNED_REPLAY_ROUTES, anthropic_thinking_route
+    """Every Anthropic Messages route replays signed carriers, including custom relays.
 
-    return getattr(agent, "api_mode", None) == "anthropic_messages" and anthropic_thinking_route(
-        getattr(agent, "base_url", None), getattr(agent, "model", None)
-    ) in SIGNED_REPLAY_ROUTES
+    Server rejection, not a hostname or model allowlist, decides which blocks stop replaying.
+    """
+    return getattr(agent, "api_mode", None) == "anthropic_messages"
 
 
 def rejected_thinking_fingerprints(session_db: Any, session_id: Any, *, persistence: Any = None) -> set[str]:

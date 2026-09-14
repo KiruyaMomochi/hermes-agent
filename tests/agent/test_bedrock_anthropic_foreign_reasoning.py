@@ -1,4 +1,4 @@
-"""Bedrock GPT -> Claude: another model's sealed reasoning never reaches Claude on the Anthropic Messages path.
+"""Bedrock GPT -> Claude: server-rejected reasoning is suppressed without falling back.
 
 A Bedrock session on a reasoning GPT (Converse) stores GPT's sealed reasoning as ``redacted_thinking`` in
 ``reasoning_details`` and stamps the turn with the issuing model (``CONVERSE_ISSUER_TYPE``). #142139 made
@@ -7,9 +7,9 @@ AnthropicBedrock (``anthropic_messages``) path instead, which replayed the blob;
 ``Invalid `data` in `redacted_thinking` block``, and that 400 used to classify as ``format_error`` and fail
 over to GPT on every turn.
 
-Two layers are pinned here: the converter drops thinking minted by a non-Claude model (stamped turns), and
-the classifier routes the rejection to the existing ``thinking_signature`` recovery (the safety net for
-unstamped turns from older sessions), so the turn stays on Claude.
+The Anthropic converter replays intact carriers regardless of their issuing model. The classifier
+routes rejection to durable ``thinking_signature`` recovery for stamped and unstamped turns alike,
+so later requests stay on Claude without replaying the rejected blob. Converse retains its own policy.
 """
 
 from __future__ import annotations
@@ -62,11 +62,11 @@ def _convert(history: list[dict], model: str = CLAUDE, base_url: str = BEDROCK_U
     return wire
 
 
-# --- Root: the converter never replays a non-Claude model's reasoning ---------------------------------------
+# --- Anthropic conversion preserves intact carriers regardless of issuer ----------------------------------
 
 
 @pytest.mark.parametrize("base_url", [BEDROCK_URL, None], ids=["bedrock", "anthropic-native"])
-def test_gpt_stamped_reasoning_never_reaches_claude_and_claude_keeps_its_own(base_url):
+def test_gpt_and_claude_stamped_reasoning_replay_intact(base_url):
     history = [
         {"role": "user", "content": "q1"}, _gpt_turn("a1"),
         {"role": "user", "content": "q2"}, _claude_turn("a2", "claude-sig-2"),
@@ -74,13 +74,13 @@ def test_gpt_stamped_reasoning_never_reaches_claude_and_claude_keeps_its_own(bas
     ]
     wire = _convert(history, base_url=base_url)
 
-    assert GPT_BLOB not in json.dumps(wire)
-    assert "gpt readable summary" not in json.dumps(wire)
+    assert GPT_BLOB in json.dumps(wire)
+    assert "gpt readable summary" in json.dumps(wire)
     assert {"type": "thinking", "thinking": "claude chain", "signature": "claude-sig-2"} in _wire_thinking(wire)
-    assert wire[1]["content"] == [{"type": "text", "text": "a1"}]
+    assert wire[1]["content"] == _gpt_turn("a1")["reasoning_details"][:2] + [{"type": "text", "text": "a1"}]
 
 
-def test_fallback_mid_tool_loop_drops_gpt_reasoning_from_the_in_flight_loop():
+def test_fallback_mid_tool_loop_replays_intact_gpt_reasoning():
     call = {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
     history = [
         {"role": "user", "content": "run it"}, _gpt_turn("", tool_call=call),
@@ -88,9 +88,9 @@ def test_fallback_mid_tool_loop_drops_gpt_reasoning_from_the_in_flight_loop():
     ]
     wire = _convert(history)
 
-    assert GPT_BLOB not in json.dumps(wire)
-    assert _wire_thinking(wire) == []
-    assert [b["type"] for b in wire[1]["content"]] == ["tool_use"]
+    assert GPT_BLOB in json.dumps(wire)
+    assert _wire_thinking(wire) == _gpt_turn("")["reasoning_details"][:2]
+    assert [b["type"] for b in wire[1]["content"]] == ["thinking", "redacted_thinking", "tool_use"]
 
 
 def test_claude_stamped_converse_turn_keeps_its_signed_thinking_and_redacted_blob():
@@ -140,7 +140,7 @@ def test_unresolved_profile_arn_stamp_keeps_claudes_own_thinking(monkeypatch, wi
 
 
 @pytest.mark.parametrize("wire", ["anthropic", "converse"])
-def test_profile_arn_resolving_to_gpt_still_drops_its_reasoning(monkeypatch, wire):
+def test_profile_arn_resolving_to_gpt_follows_the_wire_replay_policy(monkeypatch, wire):
     import agent.bedrock_adapter as bedrock
     from agent.bedrock_adapter import convert_messages_to_converse
 
@@ -150,7 +150,7 @@ def test_profile_arn_resolving_to_gpt_still_drops_its_reasoning(monkeypatch, wir
     turn["reasoning_details"].append({"type": CONVERSE_ISSUER_TYPE, "model": PROFILE_ARN})
     history = [{"role": "user", "content": "q1"}, turn, {"role": "user", "content": "q2"}]
     if wire == "anthropic":
-        assert GPT_BLOB not in json.dumps(_convert(history))
+        assert GPT_BLOB in json.dumps(_convert(history))
     else:
         _system, msgs = convert_messages_to_converse(history, model=CLAUDE)
         assert _converse_assistant_reasoning(msgs) == []
@@ -270,13 +270,14 @@ def _gpt_history(*, stamped: bool) -> list[dict]:
     ]
 
 
-def test_switch_to_claude_never_sends_stamped_gpt_reasoning(bedrock_claude_agent, caplog):
+def test_switch_to_claude_recovers_rejected_stamped_gpt_reasoning(bedrock_claude_agent, caplog):
     agent, log, converse_models = bedrock_claude_agent
     with caplog.at_level(logging.INFO):
         result = agent.run_conversation("q3", conversation_history=_gpt_history(stamped=True))
 
-    assert result["final_response"] == "claude answer 1"
-    assert log == [{"model": CLAUDE, "sent_gpt_blob": False, "claude_signatures": []}]
+    assert result["final_response"] == "claude answer 2"
+    assert [entry["sent_gpt_blob"] for entry in log] == [True, False]
+    assert {entry["model"] for entry in log} == {CLAUDE}
     assert GPT not in converse_models
     assert "Fallback activated" not in caplog.text
 
