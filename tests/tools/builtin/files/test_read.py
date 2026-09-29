@@ -45,6 +45,15 @@ def test_compaction_restarts_only_the_target_tasks_repeat_guard(tmp_path, monkey
     assert "BLOCKED" in retrieve("control")["error"]
 
 
+def test_file_path_alias_reads_same_file_as_path(monkeypatch, tmp_path):
+    _bind_local(monkeypatch, tmp_path)
+    target = tmp_path / "alias.txt"
+    target.write_text("alias content", encoding="utf-8")
+    via_path = json.loads(file_tools._handle_read_file({"path": str(target)}, task_id="alias-path"))
+    via_alias = json.loads(file_tools._handle_read_file({"file_path": str(target)}, task_id="alias-file-path"))
+    assert via_alias == via_path
+
+
 def _bind_local(monkeypatch, tmp_path):
     monkeypatch.setenv("TERMINAL_ENV", "local")
     monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
