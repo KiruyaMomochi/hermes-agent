@@ -1303,6 +1303,8 @@ def _build_gateway_agent_history(
             replay_timestamp = msg.get("timestamp")
             # Clean before rendering: a timestamp prefix hides recovery notes
             # from the startswith-based stripper. Retain an embedded original time.
+            clean_body = content
+            body = content
             if role == "user":
                 if isinstance(content, str):
                     body, embedded_timestamp = _strip_msg_ts(content, tz=_msg_tz)
@@ -1323,23 +1325,34 @@ def _build_gateway_agent_history(
                 # Preserve only a sidecar matching the complete rendered message,
                 # optionally followed by the normal context separator. Cleanup
                 # above already invalidated sidecars containing stripped content.
-                sidecar = entry.get("api_content") or msg.get("api_content")
-                if sidecar and rendered != content:
+                sidecar = entry.get("api_content") or (
+                    msg.get("api_content") if clean_body == body else None
+                )
+                if sidecar:
+                    memory_prefix = ""
+                    sidecar_rest = sidecar
+                    if sidecar.startswith("<memory-context>\n"):
+                        close_marker = "\n</memory-context>\n\n"
+                        close_idx = sidecar.find(close_marker)
+                        if close_idx != -1:
+                            split_at = close_idx + len(close_marker)
+                            memory_prefix = sidecar[:split_at]
+                            sidecar_rest = sidecar[split_at:]
                     # A sidecar may have been produced with the old verbose
                     # prefix. Compare its prefix-stripped body so changing the
                     # display format does not discard API-only context.
-                    sidecar_body, _ = _strip_msg_ts(sidecar, tz=_msg_tz)
-                    if (sidecar == rendered or sidecar.startswith(rendered + "\n\n")
-                            or (clean_body == body and "[The user sent an image" in sidecar
+                    sidecar_body, _ = _strip_msg_ts(sidecar_rest, tz=_msg_tz)
+                    if (sidecar_rest == rendered or sidecar_rest.startswith(rendered + "\n\n")
+                            or (clean_body == body and "[The user sent an image" in sidecar_rest
                                 and (stamp := _format_msg_ts(replay_timestamp, tz=_msg_tz))
-                                and stamp in sidecar)):
+                                and stamp in sidecar_rest)):
                         pass
                     elif sidecar_body == content or sidecar_body.startswith(content + "\n\n"):
-                        sidecar = rendered + sidecar_body[len(content):]
+                        sidecar = memory_prefix + rendered + sidecar_body[len(content):]
                     elif clean_body == body and "[The user sent an image" in sidecar_body:
                         # Text-mode vision descriptions lead the authored text; the durable row
                         # holds image refs instead. Keep upstream's API-only note when restamping.
-                        sidecar = (f"{prefix} " if prefix else "") + sidecar_body
+                        sidecar = memory_prefix + (f"{prefix} " if prefix else "") + sidecar_body
                     else:
                         sidecar = None
                 if sidecar:
