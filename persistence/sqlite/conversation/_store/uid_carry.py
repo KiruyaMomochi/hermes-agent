@@ -61,7 +61,7 @@ def recover_legacy_carry_uids(holder, conn, session_id: str, messages: list[dict
             continue
         row = conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id = ?",
                            (session_id, rid)).fetchone()
-        if row and (uid := row["message_uid"]) and uid not in seen and _same_payload(row, msg):
+        if row and (uid := row["message_uid"]) and uid not in seen and _same_payload(holder, row, msg):
             if _same_version(holder, row, dict(msg, message_uid=uid)):
                 msg["message_uid"] = uid
                 seen.add(uid)

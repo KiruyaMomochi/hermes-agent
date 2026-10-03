@@ -758,10 +758,12 @@ def test_native_vision_turn_persists_a_renderable_image_ref(tmp_path):
     """End to end through the real session-store flush: whichever image input
     mode the turn used, the durable row carries an ``@image:`` ref the desktop
     can render after a restart."""
-    from unittest.mock import MagicMock
-
     from agent.image_routing import build_native_content_parts
+    from persistence_assembly import open_persistence, profile_scope
     from run_agent import AIAgent
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
 
     img_dir = tmp_path / "Application Support" / "composer-images"
     img_dir.mkdir(parents=True)
@@ -776,28 +778,39 @@ def test_native_vision_turn_persists_a_renderable_image_ref(tmp_path):
     native_parts, skipped = build_native_content_parts("what is in this photo?", [str(img)])
     assert not skipped
 
-    agent = AIAgent.__new__(AIAgent)
-    agent._session_db = MagicMock()
-    agent._session_db_created = True
-    agent.session_id = "s-1"
-    agent._last_flushed_db_idx = 0
-    agent._persist_disabled = False
-    agent._flushed_db_message_ids = set()
-    agent._flushed_db_message_session_id = None
-    agent._pending_cli_user_message = None
-    agent._persist_user_message_timestamp = None
-    agent._persist_user_message_idx = 0
-    agent._persist_user_message_override = server._build_persist_user_message(
-        "what is in this photo?", [str(img)], native_parts
-    )
+    db = open_persistence(profile_scope(home=tmp_path / "hermes-home"))
+    try:
+        seed_session(db, "s-1", "cli")
+        agent = AIAgent.__new__(AIAgent)
+        agent.persistence = db
+        agent._session_db = db
+        agent._session_db_created = True
+        agent.session_id = "s-1"
+        agent._last_flushed_db_idx = 0
+        agent._persist_disabled = False
+        agent._flushed_db_message_ids = set()
+        agent._flushed_db_message_session_id = None
+        agent._pending_cli_user_message = None
+        agent._persist_user_message_timestamp = None
+        agent._persist_user_message_idx = 0
+        agent._persist_user_message_override = server._build_persist_user_message(
+            "what is in this photo?", [str(img)], native_parts
+        )
 
-    agent._flush_messages_to_session_db([{"role": "user", "content": native_parts}], [])
+        agent._flush_messages_to_session_db([{"role": "user", "content": native_parts}], [])
 
-    written = agent._session_db.append_messages_batch.call_args.kwargs["messages"][0]["content"]
-    assert f"@image:`{img}`" in written
-    assert "what is in this photo?" in written
-    # The model keeps the pixels for the rest of the session.
-    assert any(part.get("type") == "image_url" for part in agent._persist_user_message_override)
+        written, image_refs = raw_holder(db)._read_one(
+            "SELECT content, image_refs FROM messages WHERE session_id = 's-1'"
+        )
+        assert f"@image:`{img}`" in written
+        assert "what is in this photo?" in written
+        assert image_refs is not None
+        reloaded = conversation(db, "s-1")[0]["content"]
+        assert any(isinstance(part, dict) and part.get("type") == "image_url" for part in reloaded)
+        # The model keeps the pixels for the rest of the session.
+        assert any(part.get("type") == "image_url" for part in agent._persist_user_message_override)
+    finally:
+        db.close()
 
 
 def test_prompt_submit_passes_persist_user_message_to_agent(monkeypatch):

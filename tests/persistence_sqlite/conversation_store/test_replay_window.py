@@ -1,7 +1,9 @@
 """Resume decoding: distinct user bursts stay linear, and the per-row index answers exactly like sqlite3.Row."""
 import json
 import sqlite3
+import pytest
 from contextlib import closing
+from types import SimpleNamespace
 from typing import Any, cast
 
 from persistence.sqlite.conversation._store import messages, replayed_user
@@ -15,7 +17,7 @@ def _rows(db, specs, names=COLUMNS, lead="", tail=""):
 
 
 def _decode(rows, include_ancestors=False, include_row_ids=False):
-    return messages._rows_to_conversation(cast(Any, None), rows, session_id="s", include_ancestors=include_ancestors,
+    return messages._rows_to_conversation(cast(Any, SimpleNamespace(db_path=":memory:")), rows, session_id="s", include_ancestors=include_ancestors,
                                           repair_alternation=False, include_row_ids=include_row_ids)
 
 
@@ -50,6 +52,9 @@ def test_row_index_matches_sqlite_row_lookup_for_every_projection_shape():
         def __getitem__(self, key):
             return self.row[key]
 
+        def keys(self):
+            return self.row.keys()
+
     def outcome(rows):
         try:
             return json.dumps(_decode(rows, include_row_ids=True))
@@ -72,3 +77,15 @@ def test_row_index_matches_sqlite_row_lookup_for_every_projection_shape():
             seen[name] = (outcome(rows), outcome([Plain(row) for row in rows]))
     assert all(fast == slow for fast, slow in seen.values()), seen
     assert '"reasoning": "why"' in seen["case"][0] and seen["missing"][0] == "IndexError"
+
+
+@pytest.mark.parametrize('names,tail', [(COLUMNS, ''), (COLUMNS[::-1], ''), (COLUMNS, ", 'other' AS reasoning")])
+def test_image_sidecar_restored_on_indexed_and_sqlite_fallback_paths(names, tail):
+    image = {'type': 'image_url', 'image_url': {'url': 'https://example.com/scene.png'}}
+    refs = json.dumps([{'type': 'text', 'text': 'Look'}, {'type': 'image_ref', 'url': image['image_url']['url']}])
+    spec = dict(id=1, role='user', content='Look\n[screenshot]', image_refs=refs, message_uid='image-turn')
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.row_factory = sqlite3.Row
+        result = _decode(_rows(db, [spec], names, tail=tail))
+    assert result[0]['content'] == [{'type': 'text', 'text': 'Look'}, image]
+    assert result[0]['image_refs'] == refs

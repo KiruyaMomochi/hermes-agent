@@ -278,7 +278,6 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
         assert agent._session_db.method_calls == []
 
     def test_multimodal_context_rewrites_the_row_by_id(self):
-        from session_rules.turns import _durable_content
         from agent.turn_context import _append_multimodal_context
 
         agent = self._agent()
@@ -287,7 +286,7 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
         ]}
         _append_multimodal_context(agent, message, "", "PLUGIN CONTEXT", preflight_compressed=False)
         agent.persistence.messages.set_user_message_content.assert_called_once_with(
-            "s1", 9, _durable_content(message["content"]), {"typed_ask": "look"})
+            "s1", 9, message["content"], {"typed_ask": "look"})  # the writer needs the image for its sidecar
         assert agent._session_db.method_calls == []
 
 

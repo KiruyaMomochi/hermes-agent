@@ -2,6 +2,7 @@
 
 
 from __future__ import annotations
+from persistence.sqlite.conversation._store.image_refs import restored_content
 from collections import Counter
 from collections.abc import Collection
 from typing import Any, Optional
@@ -154,7 +155,7 @@ def _claim_stored_copy(
 ) -> Optional[int]:
     """First pass: the unclaimed dict naming *row* (``_row_id``, else uid) that replays exactly as it does."""
     identity = _row_identity(
-        row["role"], _decode_content(row["content"]), row["tool_call_id"], _parse_tool_calls(row["tool_calls"]))
+        row["role"], restored_content(row, str(holder.db_path), _decode_content), row["tool_call_id"], _parse_tool_calls(row["tool_calls"]))
     named = by_row.get(int(row["id"]))
     candidates = [named[0]] if named and named[1] == identity and named[2] and named[2] == row[MESSAGE_UID] else []
     row_uid = row[MESSAGE_UID] or None
@@ -214,7 +215,7 @@ def _rewrite_explains(holder: StoreHolder, row, held: dict[str, Any]) -> bool:
         return False
     if (_parse_tool_calls(held.get("tool_calls")) or None) != (_parse_tool_calls(row["tool_calls"]) or None):
         return False
-    stored = _loaded_view_content(role, _decode_content(row["content"]))
+    stored = _loaded_view_content(role, restored_content(row, str(holder.db_path), _decode_content))
     content = _loaded_view_content(role, held.get("content"))
     if not _same_version(holder, row, held):
         return False
@@ -276,7 +277,7 @@ def refuse_stale_replacements(holder: StoreHolder, conn, session_id: str, held: 
                 continue
             pending = gone[row[MESSAGE_UID]]
             for index, message in enumerate(pending):
-                if _same_payload(row, message) and _same_version(holder, row, message):
+                if _same_payload(holder, row, message) and _same_version(holder, row, message):
                     replacements[pending.pop(index)["_row_id"]] = row["id"]
                     break
             else:
@@ -331,7 +332,7 @@ def _resolve_carried_row_ids(
     for held in carried_messages:
         uid = message_uid_or_none(held)
         if not uid:
-            if (legacy := _legacy_coverage_id(conn, session_id, held)) is not None:
+            if (legacy := _legacy_coverage_id(holder, conn, session_id, held)) is not None:
                 resolved.append(legacy)
             continue
         candidates = by_uid.get(uid, [])
@@ -347,13 +348,13 @@ def _resolve_carried_row_ids(
         counts = Counter(row[MESSAGE_UID] for row in rows)
         for row in rows:
             uid = row[MESSAGE_UID]
-            if any((counts[uid] == 1 or rid == row["id"]) and _same_payload(row, msg) and _same_version(holder, row, msg)
+            if any((counts[uid] == 1 or rid == row["id"]) and _same_payload(holder, row, msg) and _same_version(holder, row, msg)
                    for rid, msg in named[uid]):
                 resolved.append(int(row["id"]))
     return resolved
 
 
-def _legacy_coverage_id(conn, session_id: str, held: dict[str, Any]) -> Optional[int]:
+def _legacy_coverage_id(holder: StoreHolder, conn, session_id: str, held: dict[str, Any]) -> Optional[int]:
     """Pre-UID coverage records only name physical rewind targets, never timestamp
     donors or race claims. Validate a row id or a unique stored clock tick; never
     search for a row by text. Ambiguous ticks cannot identify a rewind target.
@@ -362,13 +363,13 @@ def _legacy_coverage_id(conn, session_id: str, held: dict[str, Any]) -> Optional
     for field, value in (("id", held.get("_row_id")), ("timestamp", held.get("timestamp"))):
         if value is not None:
             rows = conn.execute(sql + field + " = ? LIMIT 2", (session_id, value)).fetchall()
-            if len(rows) == 1 and _same_payload(rows[0], held):
+            if len(rows) == 1 and _same_payload(holder, rows[0], held):
                 return int(rows[0]["id"])
     return None
 
 
-def _same_payload(row, message):
-    return (_row_identity(row["role"], _decode_content(row["content"]), row["tool_call_id"],
+def _same_payload(holder: StoreHolder, row, message):
+    return (_row_identity(row["role"], restored_content(row, str(holder.db_path), _decode_content), row["tool_call_id"],
                           _parse_tool_calls(row["tool_calls"]))
             == _row_identity(message.get("role", "unknown"), message.get("content"), message.get("tool_call_id"),
                              _parse_tool_calls(message.get("tool_calls"))))
@@ -428,13 +429,13 @@ def _matching_retired_ids(
     role = str(retired.get("role") or "")
     bound = watermark is not None
     rows = conn.execute(
-        "SELECT id, content, tool_call_id, tool_calls FROM messages WHERE session_id = ? AND active = 1 "
+        "SELECT id, role, content, tool_call_id, tool_calls, image_refs FROM messages WHERE session_id = ? AND active = 1 "
         f"AND role = ?{' AND id <= ?' if bound else ''} ORDER BY id",
         (session_id, role, *((int(watermark),) if bound else ()))).fetchall()
     want_calls = list(retired.get("tool_call_ids") or ())
     matches = []
     for row in rows:
-        content = _loaded_view_content(role, _decode_content(row["content"]))
+        content = _loaded_view_content(role, restored_content(row, str(holder.db_path), _decode_content))
         if (content or None) != (retired.get("content") or None):
             continue
         if (row["tool_call_id"] or None) != (retired.get("tool_call_id") or None):
@@ -470,9 +471,9 @@ def _merged_user_run(
     content, _ = strip_leading_message_timestamps(content)
     bound = watermark is not None
     rows = [
-        (int(row["id"]), row["role"], _loaded_view_content(row["role"], _decode_content(row["content"])))
+        (int(row["id"]), row["role"], _loaded_view_content(row["role"], restored_content(row, str(holder.db_path), _decode_content)))
         for row in conn.execute(
-            f"SELECT id, role, content FROM messages WHERE session_id = ? AND active = 1"
+            f"SELECT id, role, content, image_refs FROM messages WHERE session_id = ? AND active = 1"
             f"{' AND id <= ?' if bound else ''} ORDER BY id",
             (session_id, *((int(watermark),) if bound else ()))).fetchall()]
     # Dropping an orphan can make user rows adjacent only in the repaired view.
