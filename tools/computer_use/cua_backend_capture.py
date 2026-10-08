@@ -78,11 +78,12 @@ def _is_cua_driver_self_window(w: dict[str, Any]) -> bool:
 
 
 def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool,
-                           exact_target: bool = False, active_window: Callable[[], Optional[int]] | None = None) -> dict[str, Any]:
+                           exact_target: bool = False, active_window: Callable[[], Optional[int]] | None = None,
+                           remote_target: bool = False) -> dict[str, Any]:
     """Best window from z-sorted (frontmost-first) list_windows output. Unqualified default captures on
     Linux (no app filter, no exact target) skip desktop/shell helper windows first — targetable but capture
     as empty — and when every remaining candidate shares one ``z_index`` (the common X11 case)
-    ``_NET_ACTIVE_WINDOW`` beats list order. Exact-target captures never pay for the ``xprop`` probe.
+    ``_NET_ACTIVE_WINDOW`` beats list order on local displays. Exact-target captures never pay for ``xprop``.
 
     Callers pass windows already sorted by ``z_index`` descending (higher = frontmost). When ordering is
     informative, keep that frontmost contract. See #58026.
@@ -98,7 +99,7 @@ def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool
             pool = external
     if not exact_target and not app_requested and sys.platform == "linux":
         pool = [w for w in pool if _is_real_app_window(w)] or pool
-        if pool and _z_index_uninformative(pool):
+        if not remote_target and pool and _z_index_uninformative(pool):
             active_id = (active_window or _linux_x11_active_window_id)()
             if active_id is not None and (hit := [w for w in pool if w.get("window_id") == active_id]):
                 return hit[0]
@@ -173,6 +174,7 @@ class _CaptureMixin:
         return type(self._session) is _cb._CuaDriverSession and _cb.sandbox_mcp_invocation() is None
 
     if TYPE_CHECKING:
+        target: Optional[str]
         _session: Any
         _session_id: str
         _active_pid: Optional[int]
@@ -289,7 +291,8 @@ class _CaptureMixin:
         if not windows:
             # Diagnose instead of a bare 0x0: the dominant real-world cause on Linux is a locked desktop session.
             from tools.computer_use import cua_backend as _cb
-            return self._failed_capture(mode, _cb._empty_discovery_reason())
+            reason = _cb._empty_discovery_reason(target=self.target)
+            return self._failed_capture(mode, reason)
         if not app:
             return windows
         if app.strip().lower() in _DESKTOP_SHELL_SENTINELS:
@@ -303,7 +306,7 @@ class _CaptureMixin:
         # macOS list_windows returns the localized app name (e.g. "計算機"), so `app="Calculator"` legitimately misses.
         return self._match_windows_for_app(windows, app) or self._failed_capture(mode, _NO_APP_MATCH_MSG.format(app=app))
 
-    def _gws_args(self) -> dict[str, Any]:
+    def _gws_args(self, mode: str = "som") -> dict[str, Any]:
         """``get_window_state`` args.
 
         ``max_elements`` bounds the DRIVER's accessibility walk, not just its response: tool.py caps the
@@ -318,12 +321,17 @@ class _CaptureMixin:
         from tools.computer_use import cua_backend as _cb  # lazy: cua_backend imports this module at import time
         if capped := _cb._cua_configured_ax_max_elements():
             args["max_elements"] = capped
-        # Cua >= 0.35 defaults to compact Markdown without tokens or frames.
-        if self._session.supports_input_value("get_window_state", "tree_format", "elements"):
+        # Newer drivers default to markdown, which drops bounds and click tokens.
+        # Negotiate optional fields: older schemas reject additional properties.
+        if mode != "vision" and self._session.supports_input_value("get_window_state", "tree_format", "elements"):
             args["tree_format"] = "elements"
             # Windows UI Automation can time out before the first node, even on a small window.
             if sys.platform == "win32" and self._session.supports_input_value("get_window_state", "timeout_ms", 4000):
                 args["timeout_ms"] = 4000
+        if mode == "ax" and self._session.supports_input_property("get_window_state", "include_screenshot"):
+            args["include_screenshot"] = False
+        if mode == "vision" and self._session.supports_input_property("get_window_state", "include_accessibility_tree"):
+            args["include_accessibility_tree"] = False
         return args
 
     def _wait_args(self, pid: int, window_id: int, label: str) -> dict[str, Any]:
@@ -417,22 +425,13 @@ class _CaptureMixin:
         return result
 
     def _capture_vision(self) -> tuple[Optional[str], Optional[str], list[UIElement], str]:
-        """Pixels only, ``elements`` always empty: ``(png_b64, mime, [], window_title)``. Drivers advertising the
-        cheaper standalone ``screenshot`` tool use it; current drivers folded PNG capture into ``get_window_state``
-        (tree DISCARDED here). Before discovery ran we still try ``screenshot`` first and fall back, so the path
-        self-heals on any driver version."""
-        png_b64, image_mime_type, window_title = None, None, ""
-        args = self._gws_args()
-        args.pop("tree_format", None)
-        args.pop("timeout_ms", None)
-        if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
-            png_b64, image_mime_type = _image_from_tool_result(self._call_capture_tool("screenshot", {
-                "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
-        if not png_b64:
-            # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
-            # and useful; `elements` stays empty by contract. Keep the compact default on both transports.
-            gws_out = self._call_capture_tool("get_window_state", args)
-            (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
+        """Pixels only, with a session-owned snapshot for subsequent pixel input.
+        A standalone screenshot does not establish the driver's click context; discard the
+        get_window_state tree here (or skip its walk when supported) while retaining
+        its screenshot on the same connection."""
+        args = self._gws_args("vision")
+        gws_out = self._call_capture_tool("get_window_state", args)
+        (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
         if not png_b64:
             cli_out = self._cli_refetch(
                 "get_window_state", args, 30.0, "vision screenshot",
@@ -442,11 +441,11 @@ class _CaptureMixin:
                 png_b64, image_mime_type = cli_out["images"][0], "image/png"
         return png_b64, image_mime_type, [], window_title
 
-    def _capture_window_state(self) -> tuple[Optional[str], Optional[str], list[UIElement], str]:
-        """AX tree + screenshot. Returns ``(png_b64, mime, elements, window_title)``."""
+    def _capture_window_state(self, mode: str = "som") -> tuple[Optional[str], Optional[str], list[UIElement], str]:
+        """AX tree + optional screenshot. Returns ``(png_b64, mime, elements, window_title)``."""
         # A flaky bridge can return a degenerate result (no screenshot AND no parseable tree) WITHOUT raising
         # — a silent 0x0 to the model. Distinct from the EAGAIN path handled in call_tool: here MCP "succeeded".
-        gws_args = self._gws_args()
+        gws_args = self._gws_args(mode)
         gws_out = self._fetch_or_refetch(
             "get_window_state", gws_args, 30.0, "get_window_state", _gws_is_empty,
             "cua-driver get_window_state returned an empty result over MCP (pid=%s window_id=%s); re-fetching via CLI "
@@ -470,7 +469,7 @@ class _CaptureMixin:
     def capture(self, mode: str = "som", app: Optional[str] = None, pid: Optional[int] = None,
                 window_id: Optional[int] = None) -> CaptureResult:
         """Capture the frontmost on-screen window or an exact known target: `list_windows` +
-        `get_window_state` (ax/som) or `screenshot` (vision). Only the structured
+        `get_window_state` for every window capture mode (vision discards the tree). Only the structured
         ``structuredContent.windows`` shape is supported."""
         # Schema-filler ids (models zero-fill optional properties) must not read as a targeting request.
         pid, window_id = [None if _is_placeholder_id(v) else v for v in (pid, window_id)]
@@ -482,8 +481,10 @@ class _CaptureMixin:
         windows = self._resolve_capture_windows(mode, app, pid, window_id)
         if isinstance(windows, CaptureResult):
             return windows
+        from tools.computer_use import cua_backend as _cb
+        remote_target = _cb._is_remote_cua_target(self.target)
         target = _select_capture_target(windows, app_requested=bool(app), exact_target=exact_target,
-                                        active_window=self._capture_active_window)
+                                        active_window=self._capture_active_window, remote_target=remote_target)
         self._set_active_target(target)
         app_name = target["app_name"]
         # Record the resolved app so capture_after= follow-ups re-target the same app rather than falling back
@@ -491,11 +492,11 @@ class _CaptureMixin:
         if app or not self._last_app:
             self._last_app = app_name or app or ""
         png_b64, image_mime_type, elements, window_title = (
-            self._capture_vision() if mode == "vision" else self._capture_window_state())
+            self._capture_vision() if mode == "vision" else self._capture_window_state(mode))
         png_bytes_len, width, height = _png_metrics(png_b64, 0, 0) if png_b64 else (0, 0, 0)
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,
-                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0),
+                             ax_max_elements=0 if mode == "vision" else self._gws_args(mode).get("max_elements", 0),
                              note=MAC_EMPTY_CAPTURE_HINT if not (png_b64 or elements) and self._local_mac() else "")
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:

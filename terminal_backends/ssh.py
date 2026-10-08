@@ -1,5 +1,6 @@
 """SSH remote execution environment with ControlMaster connection persistence."""
 
+import base64
 import contextlib
 import hashlib
 import logging
@@ -30,6 +31,19 @@ logger = logging.getLogger(__name__)
 # fail the connection outright ('getsockname failed: Not a socket'). Skip multiplexing there.
 # Skip multiplexing there; each command pays a fresh connection but the backend works. See #73927.
 _SSH_MULTIPLEX = os.name != "nt"
+
+
+def _ssh_bash_arg(script: str) -> str:
+    """Single-quoted remote shell payload safe for both POSIX and Nushell login shells.
+
+    ``shlex.quote`` encodes embedded single quotes as ``'foo'"'"'bar'``, which POSIX shells
+    concatenate but Nushell rejects with a parse error. Base64 keeps the outer token purely
+    single-quoted with no embedded single quotes while leaving bash's stdin and ``$$`` untouched.
+    """
+    if "'" not in script:
+        return f"'{script}'"
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f'\'eval "$(printf %s {b64} | base64 -d)"\''
 
 
 def _ensure_ssh_available() -> None:
@@ -254,7 +268,7 @@ class SSHEnvironment(BaseEnvironment):
     def _detect_remote_home(self) -> str:
         """Detect the remote user's home directory."""
         with contextlib.suppress(Exception):
-            result = self._run_ssh("echo $HOME", timeout=10)
+            result = self._run_ssh("bash -c 'printf %s \"$HOME\"'", timeout=10)
             if result.returncode == 0 and result.stdout.strip():
                 logger.debug("SSH: remote home = %s", result.stdout.strip())
                 self._remote_home_detected = True
@@ -391,7 +405,7 @@ class SSHEnvironment(BaseEnvironment):
         )
         pidfile = f"{self.get_temp_dir().rstrip('/')}/.hermes-exec-{uuid.uuid4().hex}.pid"
         script = record_exec_group(prepend_unset(cmd_string, unset_names), pidfile)
-        cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(script), login)
+        cmd = self._build_ssh_command(send_env=values) + bash_argv(_ssh_bash_arg(script), login)
         client_env = client_env_with(values)
         proc = _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
         proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
@@ -404,7 +418,8 @@ class SSHEnvironment(BaseEnvironment):
         trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too."""
         pidfile = getattr(proc, "_hermes_exec_pidfile", None)
         if pidfile:
-            argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
+            kill_arg = _ssh_bash_arg(exec_group_kill_script(pidfile))
+            argv = self._build_ssh_command() + [f"bash -c {kill_arg}"]
             killer = launch_remote_kill(argv, label="ssh-remote-kill")
             if killer is not None:
                 self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]

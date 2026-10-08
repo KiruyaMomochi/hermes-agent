@@ -266,14 +266,34 @@ def _screenshot_dedup_record(session_id: str, digest: str, target: tuple[str, st
     with _screenshot_dedup_lock:
         if gone is None or not gone.is_set():  # a late worker must not replace the record of a newer, delivered capture
             _last_screenshot_state[session_id] = {"digest": digest, "target": target, "streak": 0, "abandoned": gone}
+def _normalize_target(raw: Any) -> Optional[str]:
+    """Canonical non-local target desktop identifier, else None (omitted / local default)."""
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    return None if not stripped or stripped in {"local", "caon"} else stripped
+
+def _active_cua_target() -> Optional[str]:
+    from tools.user_device.binding import current_machine_id
+    return _normalize_target(current_machine_id())
+
+def _is_remote_target(target: Optional[str]) -> bool:
+    return _normalize_target(target) is not None
+
+def _session_owns_cache_key(sid: str, key: str) -> bool:
+    base = key.partition("\x00")[0]
+    head, _, scope = sid.partition("@")
+    return base == sid or (base.partition("@")[0].startswith(f"{head}#")
+                           and base.partition("@")[2] == scope)
 
 def _reset_screenshot_dedup(session_id: Optional[str] = None) -> None:
-    """Forget dedup state (all sessions, or one scoped key)."""
+    """Forget dedup state (all sessions, or one scoped key plus any per-target keys)."""
     with _screenshot_dedup_lock:
         if session_id is None:
             _last_screenshot_state.clear()
         else:
-            _last_screenshot_state.pop(session_id, None)
+            for key in [k for k in _last_screenshot_state if _session_owns_cache_key(session_id, k)]:
+                _last_screenshot_state.pop(key, None)
 
 def reset_screenshot_dedup(session_id: str) -> None:
     """Compaction boundary hook (mirrors ``reset_file_dedup``): the summary may have dropped the frame an
@@ -312,16 +332,28 @@ def _cua_permission_mode(session_id: str) -> str:
             return "unrestricted"
     return configured
 
-def _new_backend(permission_mode: str) -> ComputerUseBackend:
+def _new_backend(permission_mode: str, target: Optional[str] = None) -> ComputerUseBackend:
     from plugins.computer_use import get_active_provider
-    return get_active_provider().create_backend(permission_mode=permission_mode)
+    provider = get_active_provider()
+    if target is None:
+        return provider.create_backend(permission_mode=permission_mode)
+    import inspect
+    params = inspect.signature(provider.create_backend).parameters
+    if "target" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return provider.create_backend(permission_mode=permission_mode, target=target)
+    return provider.create_backend(permission_mode=permission_mode)
 
-def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str, *,
-                     on_user_device: bool) -> ComputerUseBackend:
-    """Record a backend in the session caches. Caller holds ``_backend_lock``."""
+def _target_display_identity(target: Optional[str] = None) -> str:
+    if _is_remote_target(target):
+        return f"target:{target}"
     from tools.computer_use.cua_backend import desktop_identity
+    return desktop_identity(target=target) if target is not None else desktop_identity()
+
+def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str,
+                     target: Optional[str] = None, *, on_user_device: bool) -> ComputerUseBackend:
+    """Record a backend in the session caches. Caller holds ``_backend_lock``."""
     _backends[sid], _backend_permission_modes[sid] = backend, permission_mode
-    _backend_displays[sid] = desktop_identity()
+    _backend_displays[sid] = _target_display_identity(target)
     _backend_call_locks[sid] = threading.RLock()
     from bots.desktop.runtime import idle_stop_seconds  # health: allow PLC0415 -- like handle_computer_use's Bot Desktop imports: the screen runtime loads on first use, not with computer_use
     # A device="user" backend (``<sid>#<task>``) drives the user's computer, not this Bot Desktop: its
@@ -423,83 +455,98 @@ def _scoped_sid(session_id: str, device_task: Optional[str] = None) -> str:
     sid = str(session_id or "") + (f"#{device_task}" if device_task else "")
     return sid if get_hermes_home_override() is None else f"{sid}@{hermes_home_key()}"
 
-def _get_backend(session_id: str = "", device_task: Optional[str] = None) -> ComputerUseBackend:
-    bare_sid, sid = str(session_id or ""), _scoped_sid(session_id, device_task)
+def _backend_cache_key(session_id: str, target: Optional[str] = None, device_task: Optional[str] = None) -> str:
+    sid = _scoped_sid(session_id, device_task)
+    norm = _normalize_target(target)
+    return sid if norm is None else f"{sid}\x00{norm}"
+
+def _get_backend(session_id: str = "", device_task: Optional[str] = None, *, target: Optional[str] = None) -> ComputerUseBackend:
+    norm_target = _normalize_target(target)
+    bare_sid, cache_key = str(session_id or ""), _backend_cache_key(session_id, norm_target, device_task)
     while True:
         with _backend_lock:
             # Mode resolved under the cache lock; YOLO mutation never holds the approval lock while releasing it.
             permission_mode = _cua_permission_mode(bare_sid)  # approval state is keyed by the Hermes session id
-            if (cached := _backends.get(sid)) is None:
+            if (cached := _backends.get(cache_key)) is None:
                 # device="user": the user's computer's driver, through its device environment
                 if device_task:
                     # health: allow PLC0415 -- like _new_backend: the cua_backend chain (POSIX-only imports) loads at call time
                     from tools.computer_use.cua_backend_device import device_backend
                     backend = device_backend(device_task, permission_mode)
                 else:
-                    backend = _new_backend(permission_mode)
+                    backend = (_new_backend(permission_mode) if norm_target is None
+                               else _new_backend(permission_mode, target=norm_target))
                     # Pick timing at launch, independent of first action or other tools in the chat.
                     prepare = getattr(backend, "prepare_notebook", None)
                     if bare_sid and callable(prepare) and program.available():
                         prepare()
                 backend.start()  # under the cache lock: one backend per session; a concurrent toggle releases it
-                return _install_backend(sid, backend, permission_mode, on_user_device=bool(device_task))
-            from tools.computer_use.cua_backend import backend_display_stale, desktop_identity
-            if (_backend_permission_modes.get(sid, "standard") == permission_mode
-                    and not backend_display_stale(_backend_displays.get(sid, ""), desktop_identity())):
+                return _install_backend(cache_key, backend, permission_mode, target=norm_target,
+                                        on_user_device=bool(device_task) or _is_remote_target(norm_target))
+            from tools.computer_use.cua_backend import backend_display_stale
+            if (_backend_permission_modes.get(cache_key, "standard") == permission_mode
+                    and not backend_display_stale(_backend_displays.get(cache_key, ""),
+                                                  _target_display_identity(norm_target))):
                 return cached
             # Cua's mode and DISPLAY are fixed at daemon startup: a /yolo toggle, or a Bot Desktop that started
             # (or moved) after this backend was cached, replaces only this session's backend.
-            _, stale_lock = _detach_locked(sid)  # stopped outside the cache lock; the loop re-reads the mode first
+            _, stale_lock = _detach_locked(cache_key)  # stopped outside the cache lock; the loop re-reads the mode first
         _stop_backend(cached, stale_lock, lambda e: None)
 
 @contextlib.contextmanager
-def _backend_for_call(session_id: str = "", device_task: Optional[str] = None) -> Generator[ComputerUseBackend, None, None]:
+def _backend_for_call(session_id: str = "", device_task: Optional[str] = None, *,
+                      target: Optional[str] = None) -> Generator[ComputerUseBackend, None, None]:
     """Hold a live backend through dispatch, retrying admission but never an action.
 
     A display/mode change or release can retire a backend before lock lookup or
     while a caller waits. Revalidate AFTER acquiring its profile-scoped call
     lock; teardown needs that same lock. Never wait under the global cache lock.
     """
-    from tools.computer_use.cua_backend import backend_display_stale, desktop_identity
+    from tools.computer_use.cua_backend import backend_display_stale
 
-    sid = _scoped_sid(session_id, device_task)
+    norm_target = _normalize_target(target)
+    cache_key = _backend_cache_key(session_id, norm_target, device_task)
     while True:
-        backend = _get_backend(session_id=session_id, **({"device_task": device_task} if device_task else {}))
+        route = {}
+        if device_task:
+            route["device_task"] = device_task
+        if norm_target is not None:
+            route["target"] = norm_target
+        backend = _get_backend(session_id=session_id, **route)
         with _backend_lock:
-            if _backends.get(sid) is not backend:
+            if _backends.get(cache_key) is not backend:
                 continue
-            call_lock = _backend_call_locks[sid]
+            call_lock = _backend_call_locks[cache_key]
         with call_lock:
             with _backend_lock:
-                if (_backends.get(sid) is not backend
-                        or _backend_call_locks.get(sid) is not call_lock):
+                if (_backends.get(cache_key) is not backend
+                        or _backend_call_locks.get(cache_key) is not call_lock):
                     continue
                 # A queued call can outlive a display/config change even when
                 # no other caller has replaced the cached backend yet.
-                if (_backend_permission_modes.get(sid) != _cua_permission_mode(str(session_id or ""))
-                        or backend_display_stale(_backend_displays.get(sid, ""), desktop_identity())):
+                if (_backend_permission_modes.get(cache_key) != _cua_permission_mode(str(session_id or ""))
+                        or backend_display_stale(_backend_displays.get(cache_key, ""),
+                                                 _target_display_identity(norm_target))):
                     continue
-                _backend_last_used[sid] = time.monotonic()
+                _backend_last_used[cache_key] = time.monotonic()
             try:
                 yield backend
             finally:
                 with _backend_lock:
-                    if _backends.get(sid) is backend:
-                        _backend_last_used[sid] = time.monotonic()
+                    if _backends.get(cache_key) is backend:
+                        _backend_last_used[cache_key] = time.monotonic()
             return
 
 
 def release_computer_use_session(session_id: str) -> bool:
-    """Release one session-owned backend (lifecycle seam for hosts/plugins); idempotent, True iff one was released.
+    """Release all session-owned backends (lifecycle seam for hosts/plugins); idempotent, True iff any was released.
     Cache entries are removed BEFORE stopping so new lookups cannot retain the stale target/ref namespace. Approval
     grants are not touched here: they live in the shared store and die with ``approval.gate.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
     # The session's backends on the user's computer (``#<device task>`` keys) go with it.
-    head, _, scope = sid.partition("@")
     with _backend_lock:
-        keys = [key for key in _backends if key == sid or (
-            key.partition("@")[0].startswith(f"{head}#") and key.partition("@")[2] == scope)]
+        keys = [key for key in _backends if _session_owns_cache_key(sid, key)]
         detached = list(map(_detach_locked, keys))
     for backend, call_lock in detached:
         if backend is None:
@@ -507,6 +554,7 @@ def release_computer_use_session(session_id: str) -> bool:
         _stop_backend(backend, call_lock,
                       lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=e))
     return any(backend is not None for backend, _ in detached)
+
 
 @atexit.register
 def _shutdown_backend_atexit() -> None:
@@ -536,6 +584,8 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
+    target = _active_cua_target()
+    remote_target = _is_remote_target(target)
     # Bot Desktop lease: while a human drives the screen every action, capture included, is refused.
     from bots.desktop import lease as _bd_lease
     from bots.desktop.runtime import ensure_started_for_tool as _bd_ensure_started
@@ -548,7 +598,7 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     # device="user" drives the user's own screen: this machine's Bot Desktop lease and screen say nothing about it.
     device_task = device_task_for(kwargs.get("task_id"))
     try:
-        admitted = None if device_task else _bd_lease.assert_agent_may_act()
+        admitted = None if device_task or remote_target else _bd_lease.assert_agent_may_act()
     except _bd_lease.HumanHasControl as e:
         return _refused(e)
     if admitted is not None:
@@ -559,7 +609,7 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         args = {**args, "delivery_mode": "foreground"}
     snapshot = None
     if action == "run_steps" or (action == "program" and not _initial_observation(args)):
-        snapshot = _admit_sequence(session_id, device_task, epoch, action, args)
+        snapshot = _admit_sequence(session_id, device_task, epoch, action, args, route_target=target)
         if isinstance(snapshot, str):
             return snapshot
     if (err := _preflight(action, args)) is not None:
@@ -568,7 +618,9 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     # releases the admitted call lock on every dispatch return or exception.
     call = contextlib.ExitStack()
     try:
-        backend = call.enter_context(_backend_for_call(session_id, device_task))
+        backend = call.enter_context(
+            _backend_for_call(session_id, device_task) if device_task else
+            _backend_for_call(session_id) if target is None else _backend_for_call(session_id, target=target))
     except Exception as e:
         from plugins.computer_use import DEFAULT_BACKEND, configured_backend_name
         hint = ({"hint": "If the cua-driver binary is missing, run `hermes computer-use install`. If a Python "
@@ -618,11 +670,11 @@ def _still_bound(backend, target) -> bool:
     return isinstance(book, Notebook) and book.target is target and target == getattr(backend, "_last_target", None)
 
 
-def _admit_sequence(session_id, device_task, epoch, action, args):
+def _admit_sequence(session_id, device_task, epoch, action, args, *, route_target: Optional[str] = None):
     """Pin the exact capture before prompting. A new capture of even the same window replaces its indices."""
-    sid = _scoped_sid(session_id, device_task)
+    cache_key = _backend_cache_key(session_id, route_target, device_task)
     with _backend_lock:
-        backend = _backends.get(sid)
+        backend = _backends.get(cache_key)
         book = getattr(backend, "notebook", None)
     if not isinstance(book, Notebook):
         return json.dumps({"error": "Sequences need a captured window on the built-in driver. Use single actions."})
@@ -1411,25 +1463,27 @@ def _format_elements(elements: list[UIElement], max_lines: int = 40) -> list[str
     return out + ([f"  ... +{len(elements) - max_lines} more (call capture with app= to narrow)"] if len(elements) > max_lines else [])
 
 def _bounds_hints(elements: list[UIElement], image_width: int, image_height: int) -> tuple[Optional[float], Optional[str]]:
-    """(scale, note) when element bounds live in a different coordinate space than the screenshot, else (None, None).
-    On HiDPI displays AX bounds are native while the screenshot is downscaled, so coordinate= clicks read off the
-    screenshot miss by the scale factor. 5% slack: window chrome can hang a few px past the captured frame without
-    implying a different space. Scale heuristic: larger axis ratio wins."""
+    """Warn about AX bounds outside the image without inferring a pixel-click scale.
+    Desktop offsets, window decorations and scrollable content can all exceed the screenshot;
+    even a top-level frame is not evidence of a scale transform."""
     if not elements or image_width <= 0 or image_height <= 0:
         return None, None
-    max_x = max_y = 0
+    outside = False
     for e in elements:
         try:
             x, y, w, h = e.bounds
         except (TypeError, ValueError):
             continue
-        max_x, max_y = max(max_x, int(x) + int(w)), max(max_y, int(y) + int(h))
-    if max_x <= image_width * 1.05 and max_y <= image_height * 1.05:
+        outside |= x < 0 or y < 0 or x + w > image_width * 1.05 or y + h > image_height * 1.05
+    if not outside:
         return None, None
-    note = (f"element bounds are in native desktop coordinates (extend to ~{max_x}x{max_y}), "
-            f"NOT screenshot pixels ({image_width}x{image_height}). coordinate= clicks expect the native "
-            "space — derive click points from element bounds, or scale screenshot positions up accordingly")
-    return round(max(max_x / image_width, max_y / image_height), 2), note
+    from tools.prompt_text import tool_text
+    note = tool_text("tool_results.computer_use.bounds_note", (
+        "element bounds may include desktop offsets or off-screen content, not screenshot pixels "
+        "({image_width}x{image_height}); this does not establish a scale factor. Prefer element indices "
+        "or use window screenshot pixels for coordinate= clicks; do not scale positions from AX extents"
+    )).format(image_width=image_width, image_height=image_height)
+    return None, note
 
 
 def _capture_view(cap: CaptureResult, max_elements: int) -> SimpleNamespace:
@@ -1458,8 +1512,7 @@ def _capture_summary_lines(v: SimpleNamespace, *, has_elements_field: bool = Fal
     """Human-readable capture summary; line ORDER is contract. Lists only what `elements` surfaces, otherwise the
     summary names indices the model can't find."""
     notes = (
-        v.bounds_note and v.bounds_note + (f"; estimated scale ~{v.bounds_scale}x (screenshot position x "
-                                           f"{v.bounds_scale} ≈ native coordinate)" if v.bounds_scale else ""),
+        v.bounds_note,
         v.screenshot_path and f"shareable screenshot saved to {v.screenshot_path}",
         v.cap.note,
         v.elements_file and (f"{'' if v.ax_capped else 'full '}element tree with untruncated labels "
@@ -1499,11 +1552,12 @@ def _capture_digest(cap: CaptureResult) -> str:
                           + (cap.png_b64 or "").encode("ascii", "ignore")).hexdigest()
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
-                      session_id: Optional[str] = None) -> Any:
+                      session_id: Optional[str] = None, target: Optional[str] = None) -> Any:
+    resolved_target = _active_cua_target() if target is None else _normalize_target(target)
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v, has_elements_field=True)
     extra = None
-    dedup = (_scoped_sid(session_id), _capture_digest(cap), (str(cap.app or ""), str(cap.window_title or ""))) \
+    dedup = (_backend_cache_key(session_id, resolved_target), _capture_digest(cap), (str(cap.app or ""), str(cap.window_title or ""))) \
         if v.has_image and session_id else None
     if dedup and _screenshot_dedup_check(*dedup):
         # Unchanged frame: same pixels for the same target in this session — no image (and no aux-vision call).

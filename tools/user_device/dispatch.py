@@ -25,7 +25,7 @@ from tools.user_device.descriptor import DEVICE_TOOL_NAMES, device_tool_names
 from tools.user_device.binding import (
     bind_machine_shell, bind_process_owner, device_env_key, register_env_route, route_for_task,
     ssh_machine_env_key, ssh_machine_shell_chain)
-from tools.user_device.machines import list_agent_machines, ssh_machine_overrides
+from tools.user_device.machines import list_agent_machines, list_configured_devices, list_cua_machines, ssh_machine_overrides
 from tools.user_device.routes import CallGrant, DeviceRequestError, current_call
 
 NOT_CONNECTED_ERROR = (
@@ -146,9 +146,25 @@ def _ssh_bind_lock_for(env_task: str) -> threading.Lock:
 
 def _dispatch_ssh_machine(name: str, device: str, args: dict, kwargs: dict, call: Callable[[Any, dict], Any]) -> Any:
     task_id = kwargs.get("task_id")
+    owner = str(task_id or "default")
+    if name == "computer_use":
+        cua_machines = list_cua_machines()
+        cua_machine = next((m for m in cua_machines if m["id"] == device), None)
+        if cua_machine is not None:
+            with bind_process_owner(owner if task_id else None, machine_id=str(cua_machine["cua_target"])):
+                return call(args, kwargs)
+        if any(m["id"] == device for m in list_configured_devices()):
+            return tool_error(f'device="{device}" is not supported for {name}.')
+        choices = ['"agent"']
+        if route_for_task(task_id) is not None:
+            choices.append('"user"')
+        choices.extend(f'"{m["id"]}"' for m in cua_machines)
+        return tool_error(f"Unknown or disabled device {device!r}. Valid choices: {', '.join(choices)}.")
     machines = list_agent_machines()
     machine = next((m for m in machines if m["id"] == device), None)
     if machine is None:
+        if any(m["id"] == device for m in list_configured_devices()):
+            return tool_error(f'device="{device}" is not supported for {name}.')
         choices = ['"agent"']
         if route_for_task(task_id) is not None:
             choices.append('"user"')
@@ -156,7 +172,6 @@ def _dispatch_ssh_machine(name: str, device: str, args: dict, kwargs: dict, call
         return tool_error(f"Unknown or disabled device {device!r}. Valid choices: {', '.join(choices)}.")
     if name not in DEVICE_TOOL_NAMES:
         return tool_error(f'device="{device}" is not supported for {name}.')
-    owner = str(task_id or "default")
     env_task = ssh_machine_env_key(machine["id"], owner)
     desired = ssh_machine_overrides(machine)
     with _ssh_bind_lock_for(env_task):

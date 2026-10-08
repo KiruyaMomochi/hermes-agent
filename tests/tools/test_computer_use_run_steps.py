@@ -75,3 +75,28 @@ def test_takeover_or_suspected_noop_after_step_one_sends_no_later_input(tmp_path
     noop = _Recorder(effect="suspected_noop")
     out = json.loads(tool._dispatch(noop, "run_steps", _BATCH))
     assert noop.sent == [("type", "a")] and (out["completed"], out["failed_step"]) == (0, 1)
+
+
+@pytest.mark.parametrize("machine_id", [None, "saren"])
+def test_run_steps_and_program_dispatch_with_and_without_remote_device(machine_id):
+    from tools.user_device.binding import bind_process_owner
+
+    backend = _Recorder()
+    with bind_process_owner("chat-1", machine_id=machine_id):
+        out = json.loads(tool._dispatch(backend, "run_steps", _BATCH))
+        assert out["ok"] is True and out["completed"] == 2
+        assert backend.sent == [("type", "a"), ("click", 3)]
+
+        prog = json.loads(tool._dispatch(backend, "program", {"action": "program", "code": ""}))
+        assert "error" in prog
+
+
+def test_remote_gesture_focused_never_consults_local_x11(monkeypatch):
+    from tools.computer_use import cua_backend
+
+    monkeypatch.setattr(cua_backend, "_linux_x11_active_window_id", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("consulted local X11")))
+    backend = cua_backend.CuaDriverBackend.__new__(cua_backend.CuaDriverBackend)
+    backend.target = "saren"
+    backend._session = cua_backend._CuaDriverSession.__new__(cua_backend._CuaDriverSession)
+    backend._last_target = {"pid": 10, "window_id": 20}
+    assert backend.gesture_focused({"pid": 10, "window_id": 20}) is False

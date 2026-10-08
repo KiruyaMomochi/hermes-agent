@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from tools.user_device.descriptor import (
     DEVICE_TOOL_NAMES, agent_host_summary, agent_user_device, device_tool_names)
-from tools.user_device.machines import agent_machines, machine_target
+from tools.user_device.machines import agent_configured_devices, machine_target
 
 USER_DEVICE_HEADER = "## User's computer"
 CONNECTED_MACHINES_HEADER = "## Connected machines"
@@ -42,7 +42,8 @@ def user_device_block(device: Mapping[str, Any]) -> str:
 
 
 def connected_machines_block(machines: tuple[Mapping[str, Any], ...]) -> str:
-    tools = ", ".join(DEVICE_TOOL_NAMES)
+    has_cua = any(m.get("cua_target") for m in machines)
+    tools = ", ".join((*DEVICE_TOOL_NAMES, "computer_use") if has_cua else DEVICE_TOOL_NAMES)
     lines = [
         CONNECTED_MACHINES_HEADER,
         f"You can also run tools with a `device` parameter ({tools}) on these saved SSH machines by passing "
@@ -50,14 +51,27 @@ def connected_machines_block(machines: tuple[Mapping[str, Any], ...]) -> str:
         f"your default machine ({agent_host_summary()}):",
     ]
     for machine in machines:
-        lines.append(f"- `{machine['id']}` ({machine.get('label') or machine['id']}): {machine_target(machine)} (SSH)")
+        has_ssh = bool(machine.get("host"))
+        is_cua = bool(machine.get("cua_target"))
+        if has_ssh and is_cua:
+            lines.append(
+                f"- `{machine['id']}` ({machine.get('label') or machine['id']}): "
+                f"{machine_target(machine)} (SSH, computer_use)"
+            )
+        elif is_cua:
+            lines.append(
+                f"- `{machine['id']}` ({machine.get('label') or machine['id']}): "
+                "desktop (computer_use only)"
+            )
+        else:
+            lines.append(f"- `{machine['id']}` ({machine.get('label') or machine['id']}): {machine_target(machine)} (SSH)")
     return "\n".join(lines)
 
 
 def agent_user_device_block(agent: Any) -> str:
     """The prompt block(s) for *agent*'s user device and enabled SSH machines; ``""`` when neither exists."""
     device = agent_user_device(agent)
-    machines = agent_machines(agent)
+    machines = agent_configured_devices(agent)
     blocks = []
     if device:
         blocks.append(user_device_block(device))
@@ -85,7 +99,7 @@ def stored_prompt_matches_device(agent: Any, prompt: str) -> bool:
     """A stored prompt is reusable only when it describes the user device and enabled SSH machines
     this agent was built for (or none, when absent)."""
     device = agent_user_device(agent)
-    machines = agent_machines(agent)
+    machines = agent_configured_devices(agent)
     u_block = user_device_block(device) if device else None
     m_block = connected_machines_block(machines) if machines else None
     user_ok = (_prompt_section(prompt, USER_DEVICE_HEADER) == u_block)

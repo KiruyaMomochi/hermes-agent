@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Optional
 from tools.registry import registry
 
 from tools.user_device.descriptor import DEVICE_TOOL_NAMES, agent_host_summary, agent_user_device, device_tool_names
-from tools.user_device.machines import agent_machines, machine_target
+from tools.user_device.machines import agent_cua_machines, agent_machines, machine_target
 
 
 def device_property(
@@ -21,6 +21,7 @@ def device_property(
     machines: tuple[Mapping[str, Any], ...] = (),
     *,
     agent_side: bool = True,
+    for_computer_use: bool = False,
 ) -> dict:
     agent = (f"\"agent\" (default): the machine you run on ({agent_host_summary()})" if agent_side else
              "\"agent\" (default) does not work for this tool here: the machine you run on has no computer-use driver")
@@ -34,7 +35,10 @@ def device_property(
     for machine in machines:
         mid = str(machine["id"])
         enum.append(mid)
-        parts.append(f"\"{mid}\": {machine.get('label') or mid} ({machine_target(machine)}, over SSH).")
+        if for_computer_use:
+            parts.append(f"\"{mid}\": {machine.get('label') or mid} (desktop via cua-driver).")
+        else:
+            parts.append(f"\"{mid}\": {machine.get('label') or mid} ({machine_target(machine)}, over SSH).")
     return {"type": "string", "enum": enum, "description": " ".join(parts)}
 
 
@@ -63,21 +67,25 @@ def apply_device_parameter(agent: Any, tools: list[dict], selected: Optional[Cal
     it then works only with device="user"."""
     device = agent_user_device(agent)
     machines = agent_machines(agent)
+    cua_machines = agent_cua_machines(agent)
     offered_user = set(device_tool_names(device))
     offered_base = set(DEVICE_TOOL_NAMES) if (device or machines) else set()
     base_prop = device_property(device, machines) if (device or machines) else None
-    cua_prop = device_property(device) if (device and "computer_use" in offered_user) else None
+    cua_user = device if (device and "computer_use" in offered_user) else None
+    cua_prop = (device_property(cua_user, cua_machines, for_computer_use=True)
+                if (cua_user or cua_machines) else None)
     names = {(tool.get("function") or {}).get("name") for tool in tools}
-    if (device and "computer_use" in offered_user and "computer_use" not in names and selected is not None
+    if ((cua_user or cua_machines) and "computer_use" not in names and selected is not None
             and "computer_use" in selected() and (schema := registry.get_schema("computer_use"))):
         tools = [*tools, _with_device({"type": "function", "function": dict(schema)},
-                                      device_property(device, agent_side=False))]
+                                      device_property(cua_user, cua_machines, agent_side=False, for_computer_use=True))]
     out = []
     for tool in tools:
         name = (tool.get("function") or {}).get("name")
         if name == "computer_use":
             if cua_prop is not None:
-                device_only = _props(tool).get("device") == device_property(device, agent_side=False)
+                device_only = _props(tool).get("device") == device_property(
+                    cua_user, cua_machines, agent_side=False, for_computer_use=True)
                 out.append(tool if device_only else _with_device(tool, cua_prop))
             else:
                 out.append(_with_device(tool, None))

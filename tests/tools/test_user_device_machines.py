@@ -429,3 +429,14 @@ def test_unsafe_dash_host_is_filtered_and_ssh_command_terminates_options(monkeyp
         assert cmd[-2:] == ["--", "devbox"]
     finally:
         env.cleanup()
+
+
+def test_ssh_bash_arg_avoids_posix_quote_concatenation_for_nushell_login_hosts():
+    from terminal_backends.ssh import _ssh_bash_arg
+
+    plain = _ssh_bash_arg("echo hello")
+    assert plain == "'echo hello'"
+
+    with_quotes = _ssh_bash_arg("python3 -c 'print(1)'")
+    assert "'\"'\"'" not in with_quotes
+    assert with_quotes.startswith("'eval ") and with_quotes.endswith("'")

@@ -198,11 +198,14 @@ class _CuaDriverSession:
     # call_tool. Class-level default: tests that bypass __init__ see healthy.
     # See #74799.
     _timeout_suspect = False
+    _target: Optional[str] = None
 
     notebook_start = False
 
-    def __init__(self, bridge: _AsyncBridge, embedded_daemon: Optional[Any] = None) -> None:
+    def __init__(self, bridge: _AsyncBridge, embedded_daemon: Optional[Any] = None, *,
+                 target: Optional[str] = None) -> None:
         self._bridge, self._embedded_daemon, self._session = bridge, embedded_daemon, None
+        self._target = target
         self._lock, self._started = threading.Lock(), False
         # Per-tool capability-token sets from `tools/list` (read via supports_capability). Raw input schemas are
         # the source of truth for action properties: 0.9-era drivers advertise delivery_mode in inputSchema
@@ -240,7 +243,8 @@ class _CuaDriverSession:
         self._startup_phase = "binary-check"
         try:
             driver_cmd = _driver.resolve_cua_driver_cmd()
-            sandbox_inv = _cb.sandbox_mcp_invocation()
+            remote = _cb._is_remote_cua_target(self._target)
+            sandbox_inv = None if remote else _cb.sandbox_mcp_invocation()
             if not driver_cmd and sandbox_inv is None:
                 raise RuntimeError(_driver.cua_driver_install_hint())
             self._startup_phase = "manifest-discovery"
@@ -256,8 +260,10 @@ class _CuaDriverSession:
                 # still relaunches /Applications if no daemon answers when `mcp` connects (one that exits after
                 # this start included); see the except below. No-op elsewhere.
                 self._startup_phase = "standard-daemon"
-                start_failure = await asyncio.to_thread(_daemon.start_standard_daemon, driver_cmd)
-                (command, args), child_env = _driver._resolve_mcp_invocation(driver_cmd), _cb.cua_driver_child_env()
+                start_failure = "" if remote else await asyncio.to_thread(_daemon.start_standard_daemon, driver_cmd)
+                (command, args), child_env = (
+                    _driver._resolve_mcp_invocation(driver_cmd, **({"target": self._target} if self._target else {})),
+                    _cb.cua_driver_child_env(target=self._target))
                 if self.notebook_start:
                     child_env.setdefault("CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS", "0")
             _t_manifest = _time.monotonic()
@@ -462,6 +468,7 @@ class _CuaDriverSession:
         name, module = exc.__class__.__name__, getattr(exc.__class__, "__module__", "")
         return (name in {"ClosedResourceError", "BrokenResourceError", "EndOfStream"}
                 or (module.startswith("anyio") and "Resource" in name)
+                or (name == "McpError" and "Connection closed" in str(exc))
                 or isinstance(exc, (BrokenPipeError, EOFError)))
 
     @staticmethod
@@ -525,7 +532,7 @@ class _CuaDriverSession:
         driver_command = _driver.resolve_cua_driver_cmd()
         if not driver_command:
             raise RuntimeError(_driver.cua_driver_install_hint())
-        child_env, socket_args = _cb.cua_driver_child_env(), []
+        child_env, socket_args = _cb.cua_driver_child_env(target=self._target), []
         daemon = getattr(self, "_embedded_daemon", None)
         if daemon is not None:
             driver_command, child_env = daemon.proxy_invocation()[0], daemon.child_env()
