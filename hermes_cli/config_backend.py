@@ -220,8 +220,9 @@ def finish_interactive_config_save(path: Path) -> None:
     another group member would lock the service out of its next settings merge.
     """
     if not nixos_manages_config_mode(path):
-        with contextlib.suppress(OSError, NotImplementedError):
-            os.chmod(path, 0o600)
+        from hermes_home_permissions import home_write_mode
+        with contextlib.suppress(OSError, NotImplementedError):  # retain an opted-in shared-home ACL mask
+            os.chmod(path, home_write_mode(path, 0o600))
 
 
 def drop_other_access(path: Path) -> None:
