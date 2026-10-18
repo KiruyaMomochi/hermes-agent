@@ -17,12 +17,15 @@ def _spread_salt():
     between installs that share job ids. Empty when the store cannot hold it (offsets then key on
     job and slot only, still stable)."""
     from cron.jobs import _current_cron_store
+    from hermes_home_permissions import home_write_mode
 
     path = _current_cron_store().cron_dir / "spread_salt"
+    mode = home_write_mode(path, 0o600)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(secrets.token_hex(16))
+        os.chmod(path, mode)
     except FileExistsError:
         pass
     except OSError:

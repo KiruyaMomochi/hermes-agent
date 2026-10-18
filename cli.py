@@ -787,6 +787,12 @@ def save_config_value(key_path: str, value: any) -> bool:
             store.unset_key(key_path)
         else:
             store.set_key(key_path, value)
+        from hermes_home_permissions import home_write_mode
+        config_path = get_hermes_home() / "config.yaml"
+        try:
+            os.chmod(config_path, home_write_mode(config_path, 0o600))
+        except (OSError, NotImplementedError):
+            pass
         return True
     except ConfigIgnoredError as e:
         print(f"  {e}")
