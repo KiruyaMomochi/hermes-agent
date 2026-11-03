@@ -512,7 +512,7 @@ def _skill_catalog(
     rows blocked by platform/environment/app gates are included only when *include_hidden_revoked*
     (or *include_hidden*) is also True."""
     from agent.skill_utils import (
-        TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
+        TIER_PROJECT, extract_skill_conditions, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
     cache_key = ("with_disabled" if skip_disabled else "filtered", include_hidden, include_hidden_revoked)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
     roots, _ = skill_search_dirs()
@@ -572,6 +572,8 @@ def _skill_catalog(
             scanned.append({
                 "name": name,
                 "description": description,
+                "covers": frontmatter.get("covers", []),
+                "conditions": extract_skill_conditions(frontmatter),
                 "category": _get_category_from_path(skill_md, roots=category_roots), "tier": tier, "root": scan_dir,
                 "path": skill_md, "visible": bool(skill_matches_platform(frontmatter)
                                                   and skill_matches_environment(frontmatter, environment)
