@@ -46,6 +46,7 @@ def test_collect_stats_sane_values(populated_db):
     assert stats["logical_size_bytes"] == stats["page_count"] * stats["page_size"]
     assert stats["messages"] == 3
     assert stats["sessions"] == 2
+    assert "messages_fts_cjk" in stats["fts_tables"]
 
     # No rebuild pending on a fresh DB.
     assert stats["fts_rebuild_pending"] in (False, None)
@@ -160,6 +161,7 @@ def _base_stats(**overrides):
         "fts_tables": {
             "messages_fts": True,
             "messages_fts_trigram": True,
+            "messages_fts_cjk": False,
         },
         "fts_storage_version": 1,
         "fts_storage_upgrade_needed": False,

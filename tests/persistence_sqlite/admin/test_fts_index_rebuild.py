@@ -503,4 +503,6 @@ def test_a_chunk_after_the_store_closed_is_refused():
     with pytest.raises(StoreContention):
         optimizer.fts_rebuild_step()
     with pytest.raises(StoreContention):
+        optimizer.fts_cjk_rebuild_step()
+    with pytest.raises(StoreContention):
         optimizer._fts_teardown_trash_step()
