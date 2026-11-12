@@ -64,13 +64,13 @@ def _validated_declarations(layers, fields):
 
 
 def stream_usage_policy(agent: Any) -> tuple[bool, bool]:
-    from agent.gemini_urls import is_native_gemini_base_url
+    from agent.gemini_urls import is_native_gemini_route
 
     inputs = request_compat_inputs(agent)
     fields = _validated_declarations(_model_declarations(inputs["provider"], inputs["model"], inputs["profile"]),
                                       ("stream_usage", "unsupported_params"))
     remove = fields.get("stream_usage") is False or "stream_options" in fields.get("unsupported_params", ())
-    add = not remove and not is_native_gemini_base_url(inputs["base_url"]) and not getattr(agent, "_stream_options_unsupported", False)
+    add = not remove and not is_native_gemini_route(inputs["base_url"], inputs["provider"]) and not getattr(agent, "_stream_options_unsupported", False)
     return add, remove
 
 
