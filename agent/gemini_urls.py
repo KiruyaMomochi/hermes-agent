@@ -67,10 +67,21 @@ def is_native_gemini_base_url(base_url: str) -> bool:
     return "generativelanguage.googleapis.com" in normalized or is_vertex_express_base_url(normalized)
 
 
-def is_gemini_openai_compat_base_url(base_url: Any) -> bool:
-    """True for Google AI Studio's OpenAI-compatible ``…/openai`` subpath."""
+GEMINI_NATIVE_PROVIDER_NAMES = frozenset({"gemini", "google", "google-gemini", "google-ai-studio"})
+
+
+def is_native_gemini_route(base_url: Any = None, provider: Any = None) -> bool:
+    """Gemini-family providers use native REST on proxies unless the path opts into compatibility."""
     normalized = str(base_url or "").strip().rstrip("/").lower()
-    return bool(normalized) and "generativelanguage.googleapis.com" in normalized and normalized.endswith("/openai")
+    if is_gemini_openai_compat_base_url(normalized) or "/endpoints/" in normalized:
+        return False
+    return str(provider or "").strip().lower() in GEMINI_NATIVE_PROVIDER_NAMES or is_native_gemini_base_url(normalized)
+
+
+def is_gemini_openai_compat_base_url(base_url: Any) -> bool:
+    """Explicit OpenAI-compatible ``…/openai`` subpath, including custom proxies."""
+    normalized = str(base_url or "").strip().rstrip("/").lower()
+    return normalized.endswith("/openai")
 
 
 def gemini_accepts_parameters_json_schema(base_url: str) -> bool:

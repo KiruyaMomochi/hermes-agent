@@ -1775,8 +1775,8 @@ def _compressor_max_tokens(agent):
         if reserved is not None:
             return reserved
     from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-    from agent.gemini_urls import is_native_gemini_base_url
-    return GEMINI_DEFAULT_MAX_OUTPUT_TOKENS if is_native_gemini_base_url(agent.base_url) else None
+    from agent.gemini_urls import is_native_gemini_route
+    return GEMINI_DEFAULT_MAX_OUTPUT_TOKENS if is_native_gemini_route(agent.base_url, agent.provider) else None
 
 
 def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
