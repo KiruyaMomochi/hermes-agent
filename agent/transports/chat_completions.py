@@ -174,7 +174,7 @@ from agent.gemini_model_family import (
 )
 from agent.gemini_urls import (
     is_gemini_openai_compat_base_url as _is_gemini_openai_compat_base_url,
-    is_native_gemini_base_url,
+    is_native_gemini_route,
 )
 
 
@@ -634,7 +634,7 @@ class ChatCompletionsTransport(ProviderTransport):
             # Native Gemini speaks Google's REST schema: OpenAI-style extra_body
             # keys (tags, reasoning, provider, ...) are unknown fields -> HTTP 400.
             # The native client reads only thinking_config and the long-decode budget.
-            if is_native_gemini_base_url(params.get("base_url")):
+            if is_native_gemini_route(params.get("base_url"), params.get("provider_name") or profile.name):
                 extra_body = {k: v for k, v in extra_body.items() if k in ("thinking_config", "thinkingConfig", "max_output_tokens")}
             if extra_body:
                 api_kwargs["extra_body"] = extra_body

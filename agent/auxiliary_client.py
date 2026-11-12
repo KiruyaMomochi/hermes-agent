@@ -6297,11 +6297,9 @@ def _nous_on_messages_wire(provider_norm: str, model: str) -> bool:
 
 _NVIDIA_PROVIDER_NAMES = {"nvidia", "nvidia-nim", "nim", "build-nvidia", "nemotron"}
 def _is_gemini_native_route(provider_norm: str, effective_base: str) -> bool:
-    """Gemini native route by base URL shape (provider-name forwarding uses ``forwards_max_tokens``)."""
-    if not effective_base:
-        return False
-    from agent.gemini_urls import is_native_gemini_base_url
-    return is_native_gemini_base_url(effective_base)
+    """Gemini native routes include custom proxies selected through a Gemini-family provider."""
+    from agent.gemini_urls import is_native_gemini_route
+    return is_native_gemini_route(effective_base, provider_norm)
 
 
 def _forwards_max_tokens(provider: str, provider_norm: str, model: str, effective_base: str, task: Optional[str]) -> bool:

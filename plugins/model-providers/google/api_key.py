@@ -31,7 +31,7 @@ class GeminiProfile(ProviderProfile):
         """Native: ``thinking_config``; OpenAI-compat /openai subpath:
         ``extra_body.google.thinking_config`` (snake_case)."""
         from agent.gemini_model_family import build_gemini_thinking_config, snake_case_gemini_thinking_config
-        from agent.gemini_urls import is_gemini_openai_compat_base_url, is_native_gemini_base_url
+        from agent.gemini_urls import is_gemini_openai_compat_base_url, is_native_gemini_route
         from agent.reasoning_effort import gemini_top_thinking_level
 
         raw = build_gemini_thinking_config(context.get("model") or "", context.get("reasoning_config"))
@@ -44,17 +44,16 @@ class GeminiProfile(ProviderProfile):
             return {"extra_body": {"google": {"thinking_config": thinking_config}}} if thinking_config else {}
         from .long_decode import long_decode_max_output_tokens
 
-        # Long decode exists only on native generateContent (not /openai, not proxies).
+        # Long decode also works on proxies speaking native generateContent.
         budget = long_decode_max_output_tokens(context.get("model") or "", context.get("reasoning_config"))
-        return {"thinking_config": raw, **({"max_output_tokens": budget} if budget and is_native_gemini_base_url(base_url) else {})}
+        return {"thinking_config": raw, **({"max_output_tokens": budget} if budget and is_native_gemini_route(base_url, self.name) else {})}
 
     def create_client(self, **client_kwargs: Any) -> Any:
-        """The plugin's client (Interactions or generateContent per model) on a native Gemini base; None on
-        the OpenAI-compatible ``/openai`` surface and proxies, which keep the standard OpenAI client."""
-        from agent.gemini_urls import is_native_gemini_base_url
+        """Interactions on AI Studio, generateContent on proxies; None on explicit compatible paths."""
+        from agent.gemini_urls import is_native_gemini_route
 
         base_url = str(client_kwargs.get("base_url") or self.base_url or "")
-        if not is_native_gemini_base_url(base_url):
+        if not is_native_gemini_route(base_url, self.name):
             return None
         allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client"}
         kwargs = {k: v for k, v in client_kwargs.items() if k in allowed}
