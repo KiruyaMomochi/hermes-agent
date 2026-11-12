@@ -260,3 +260,30 @@ def test_vertex_provider_maps_gemini_helium_minimal_and_xhigh(model):
     assert profile.build_extra_body(model=model, reasoning_config={"enabled": False, "effort": "xhigh"}, base_url=base_url) == {
         "extra_body": {"google": {"thinking_config": {"include_thoughts": False, "thinking_level": "minimal"}}}
     }
+
+
+def test_custom_provider_prefixed_gemini_models_preserve_wire_id_and_capability_checks():
+    from agent.gemini_model_family import (
+        gemini_requires_tool_call_ids,
+        gemini_sampling_deprecated,
+        gemini_uses_thinking_level,
+        gemini_version,
+    )
+    from agent.reasoning_effort import bare_gemini_model_id, gemini_thinking_config
+
+    model = "4router-gemini/gemini-4-neon"
+    assert bare_gemini_model_id(model) == model  # wire id keeps the custom provider prefix
+    assert gemini_version(model) == (4, 0)
+    assert gemini_requires_tool_call_ids(model) is True
+    assert gemini_uses_thinking_level(model) is True
+    assert gemini_sampling_deprecated(model) is True
+    assert gemini_thinking_config(model, {"enabled": True, "effort": "xhigh"}) == {
+        "includeThoughts": True,
+        "thinkingLevel": "xhigh",
+    }
+    # Unversioned Gemini 4+ ids keep their family behind a custom router prefix too.
+    assert gemini_version("4router-gemini/gemini-helium") == (4, 0)
+    assert gemini_thinking_config("4router-gemini/gemini-helium", {"enabled": False}) == {
+        "includeThoughts": False,
+        "thinkingLevel": "minimal",
+    }
