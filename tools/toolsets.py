@@ -33,7 +33,7 @@ _HERMES_CORE_TOOLS = [
     "web_search", "web_extract",
     "terminal", "process_manage",
     "read_file", "write_file", "patch", "search_files",
-    "vision_analyze", "image_generate",
+    "vision_analyze", "audio_listen", "image_generate",
     "skills_list", "skill_view", "skill_manage",
     "browser_exec",  # THE browser: Python over CDP (browser-harness)
     "browser_cdp", "browser_dialog",
@@ -99,7 +99,7 @@ TOOLSETS = {
         "X (Twitter) Search.",
         ["x_search"],
     ),
-    "vision": _ts("Image analysis and vision tools", ["vision_analyze"]),
+    "vision": _ts("Image and audio understanding tools", ["vision_analyze", "audio_listen"]),
     "video": _ts("Video analysis and understanding tools (opt-in, not in default toolset)", ["video_analyze"]),
     "image_gen": _ts("Creative generation tools (images)", ["image_generate"]),
     "video_gen": _ts(
@@ -513,8 +513,7 @@ def agent_tool_surface(agent: Any, tools: list[dict[str, Any]]) -> list[dict[str
     from agent.oneshot_footprint import agent_is_oneshot, oneshot_tool_schemas
     from agent.subagents.config import agent_joins_delegation
     from tools.prompt_text import agent_tool_text, apply_tool_text
-    from tools.deferral import assemble_tool_defs
-    from tools.schemas import _resolve_active_context_length
+    from tools.deferral import _resolve_active_context_length, assemble_tool_defs
     resolve = agent_tool_text(agent)
     tools = assemble_tool_defs(apply_tool_text(tools, resolve), context_length=_resolve_active_context_length()).tool_defs
     drops = agent_tool_drops(agent)

@@ -165,7 +165,7 @@ def test_existing_converters_preserve_call_result_pair(tool_mode, mode):
     payload = build(agent, [{"role": "user", "content": "Hello"}])
     call_id = payload[2]["tool_calls"][0]["id"]
     if mode == "gemini":
-        from agent.gemini_native_adapter import build_gemini_request
+        from plugins.model_providers.google.native_adapter import build_gemini_request
 
         wire = build_gemini_request(
             messages=payload, tools=TOOLS, model="gemini-3-pro-preview"
