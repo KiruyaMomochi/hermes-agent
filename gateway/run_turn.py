@@ -42,6 +42,7 @@ from gateway.session import (
 )
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
+from gateway.run_inbound_audio import native_audio_event
 from gateway.turn_context import TurnContext
 from gateway.turn_setup_io import read_display_settings
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -1452,9 +1453,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # FIFO already has this send.
                     pending = None if executing_admission.get() else interrupt_message
             elif pending_event:
-                # Transcribe audio BEFORE it becomes the next user turn (not a path); admission does a handed-back one.
                 _pending_text = pending_event.text or ""
-                if self._pending_event_audio_paths(pending_event) and not defers_to_admission():
+                followup_key = self._session_key_for_source(pending_event.source) if pending_event.source else session_key
+                if (self._pending_event_audio_paths(pending_event) and not defers_to_admission()
+                        and not await asyncio.to_thread(native_audio_event, self, pending_event, followup_key)):
                     pending, _ = await self._transcribe_and_echo_pending_voice(
                         pending_event, adapter, source, _pending_text, log_context="Voice-drain",
                         metadata={"thread_id": source.thread_id} if source.thread_id else None,

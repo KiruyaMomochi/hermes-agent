@@ -56,6 +56,7 @@ class CLIChatTurnMixin:
     """chat() and its per-turn phase helpers."""
 
     session_id: str
+    base_url: Optional[str]
 
     # Last completed turn's raw agent result. chat() returns only the rendered
     # response string, so one-shot callers that must map an outcome onto a
@@ -373,7 +374,8 @@ class CLIChatTurnMixin:
             api_mode = str(getattr(getattr(self, "agent", None), "api_mode", "") or "")
             for kind in ("audio", "video") if (audio or video) else ():
                 modes[kind] = decide_media_input_mode(
-                    kind, _img_provider.strip(), _img_model.strip(), cfg, requested_provider=requested, api_mode=api_mode)
+                    kind, _img_provider.strip(), _img_model.strip(), cfg, requested_provider=requested, api_mode=api_mode,
+                    base_url=self.base_url or "")
         except Exception as _img_exc:
             logging.debug("image_routing decision failed, defaulting to text: %s", _img_exc)
         native_audio = audio if modes["audio"] == "native" else []
@@ -387,10 +389,11 @@ class CLIChatTurnMixin:
 
         if native_images or native_audio or native_video:
             try:
-                from agent.media_input import build_native_media_parts
+                from agent.media_input import build_native_media_parts, gemini_native_kinds
                 _parts, _skipped = build_native_media_parts(
                     text, native_images, audio_paths=native_audio, video_paths=native_video,
-                    video_audio=modes["audio"] == "native")
+                    video_audio=modes["audio"] == "native",
+                    gemini_native=gemini_native_kinds(_img_provider.strip(), _img_model.strip(), self.base_url or ""))
                 _bad_images = [p for p, _ in _skipped if p in native_images]
                 if _bad_images:
                     _cprint(f"  {_DIM}{t('cli.chat.skipped_unreadable_images', count=len(_bad_images))}{_RST}")

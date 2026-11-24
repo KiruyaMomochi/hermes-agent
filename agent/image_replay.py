@@ -19,8 +19,8 @@ first sent it and the prompt-cache prefix holds. Only retained bytes under this 
 every later turn), missing files (the gateway's settled-media sweep collects them after
 ``MEDIA_CACHE_MAX_AGE_HOURS``) and anything outside the window keep their ``[screenshot]`` text.
 
-Audio files and videos come back the same way (:func:`replay_newest_clips`), for the newest message that
-holds one. Text never opens a clip: its path must be one this chat's own admission records list as
+Frame groups come back for the newest video message (:func:`replay_newest_clips`); standalone audio
+has its own window in audio_replay. Text never opens a clip: its path must be one this chat's own admission records list as
 attached, the bytes must match their digest, and the rebuilt parts must read back as exactly the saved
 text. Any other saved clip becomes a note that it is not visible, so the model does not answer as if it were.
 """
@@ -33,6 +33,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Any, Optional
+from agent.media_input import _AUDIO_HINT_RE
 from session_rules.turns import _DURABLE_PART_TEXT, _IMAGE_PART_TYPES, _durable_content
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,6 @@ _MARKER_RE = re.compile(r"^\[screenshot(?: detail=(?P<detail>low|high|auto))?\]$
 # A saved clip (``agent.media_input``): a video is its label, one marker per frame, then its soundtrack's
 # marker; an audio file is one marker, named by the hint line in the turn's text.
 _VIDEO_LABEL_RE = re.compile(r"\[Video frames from (?P<path>.+) \| (?P<frames>\d+) frames? in order, [^|]*\]")
-_AUDIO_HINT_RE = re.compile(r"\[Audio attached at: (?P<path>.+) \| [^|\]]*\]")
 _AUDIO_MARKER = _DURABLE_PART_TEXT["input_audio"]({})
 _NOT_VISIBLE = ("sent earlier in this chat and not visible in this request; if asked about it, say you cannot see or "
                 "hear it now, never guess")
@@ -224,13 +224,14 @@ def _split_rebuilt_row(content: str) -> Optional[list[tuple[str, Any]]]:
     return parts
 
 
-def _retained_unchanged(path: Path) -> bool:
+def _retained_unchanged(path: Path, raw: bytes | None = None) -> bool:
     """This profile's own retained copy of an attachment, its bytes still matching their digest."""
     from gateway.session_ingress_media import native_inputs_root
 
     try:
         return (path.parent.parent == native_inputs_root() and not path.is_symlink() and path.is_file()
-                and hashlib.sha256(path.read_bytes()).hexdigest() == path.parent.name)
+                and not path.parent.is_symlink() and path.resolve().parent.parent == native_inputs_root()
+                and hashlib.sha256(path.read_bytes() if raw is None else raw).hexdigest() == path.parent.name)
     except OSError:
         return False
 
@@ -347,22 +348,9 @@ def _row_text(content: Any) -> str:
     """A row's text; ``replay_recent_images`` may already have split it around its photos."""
     if isinstance(content, str):
         return content
-    return "\n".join(p["text"] for p in content or () if isinstance(p, dict) and isinstance(p.get("text"), str))
-
-
-def _saved_clips(text: str, takes: dict[str, bool]) -> list[tuple[int, int, str, str, str]]:
-    """``(start, end, kind, path, saved)`` line ranges of the clips a rebuilt row names, of the kinds the model
-    *takes*. ``saved`` is what rebuilding the clip must read back as. Audio markers pair with the row's last
-    hint lines: the generated ones follow anything the user quoted."""
-    lines = text.split("\n")
-    videos = _saved_videos(lines)
-    grouped = {i for start, end, _ in videos for i in range(start, end)}
-    markers = [i for i, line in enumerate(lines) if line == _AUDIO_MARKER and i not in grouped]
-    hints = [m for line in lines if (m := _AUDIO_HINT_RE.fullmatch(line))]
-    clips = [(a, b, "video", path, "\n".join(lines[a:b])) for a, b, path in videos] if takes["video"] else []
-    if takes["audio"] and len(hints) >= len(markers) > 0:
-        clips += [(i, i + 1, "audio", hint["path"], hint[0]) for i, hint in zip(markers, hints[-len(markers):])]
-    return sorted(clips)
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
 
 
 def _attached_in_chat(agent: Any, held: dict[str, Any]) -> frozenset[str]:
@@ -373,77 +361,104 @@ def _attached_in_chat(agent: Any, held: dict[str, Any]) -> frozenset[str]:
     from session_rules.media import admission_media_references
 
     store, turn = getattr(agent, "persistence", None), getattr(agent, "_current_turn_timestamp", None)
-    if store is None or ("attached" in held and held.get("turn") == turn):
+    if store is None or ("attached" in held and held.get("turn") == turn and held.get('session') == agent.session_id):
         return held.get("attached", frozenset())
     try:  # admissions stay on the id the chat had before compression rotated it
         owner = (*_compressed_session_ids(agent), agent.session_id)[0]
         rows = call_off_event_loop(store.admissions.list, session_id=owner, pending_only=False)
         held["attached"] = frozenset(ref["path"] for row in rows for ref in admission_media_references(row.payload))
         held["turn"] = turn
+        held['session'] = agent.session_id
     except Exception:  # the turn goes on without the clip
         logger.warning("clip replay: could not read this chat's attachments", exc_info=True)
         return frozenset()
     return held["attached"]
 
 
-def _rebuild_clip(kind: str, path: str, saved: str) -> Optional[list[dict[str, Any]]]:
+def trusted_clip_rows(agent, messages, tool):
+    """Yield each user or paired tool result with its allowed paths (None for a trusted tool)."""
+    pending = set()
+    attached = None
+    for msg in messages:
+        role = msg.get('role')
+        if role != 'tool':
+            pending.clear()
+        if role == 'assistant':
+            pending = {c['id'] for c in msg.get('tool_calls') or () if isinstance(c, dict)
+                       and c.get('id') and (c.get('function') or {}).get('name') == tool}
+        elif role == 'tool' and msg.get('tool_call_id') in pending:
+            pending.remove(msg['tool_call_id'])
+            yield msg, None
+        elif role == 'user':
+            if attached is None:
+                attached = _attached_in_chat(agent, agent.__dict__.setdefault('_clip_replay', {}))
+            yield msg, attached
+
+
+def native_replay_part(agent, kind, path, load, *, saved=None):
+    held = agent.__dict__.setdefault('_clip_replay', {})
+    saved = saved or f'[{kind} attached at: {path}]'
+    if (*_route(agent), saved) in held.setdefault('too_large', set()):
+        return None
+    if part := load(path):
+        held.setdefault('parts', {})[saved] = [part]
+        return part
+    return None
+
+
+def _rebuild_clip(path: str, saved: str) -> Optional[list[dict[str, Any]]]:
     """The parts the live turn sent for an attached clip, or None when they cannot be made again exactly."""
-    from agent.media_input import MediaUnavailable, prepare_audio, prepare_video
+    from agent.media_input import MediaUnavailable, prepare_video
 
     if not _retained_unchanged(Path(path)):
         return None
     try:
-        clip = prepare_audio(path) if kind == "audio" else prepare_video(
+        clip = prepare_video(
             path, include_audio="(this model does not take audio)" not in saved)
     except (MediaUnavailable, OSError):
         return None
-    return clip.parts if (clip.hint if kind == "audio" else _durable_content(clip.parts)) == saved else None
-
-
-def _holds_live_clip(content: Any, takes: dict[str, bool]) -> bool:
-    from agent.media_input import AUDIO_PART_TYPES
-    from agent.transports.video_read import _real_group_path
-
-    return isinstance(content, list) and any(
-        (takes["audio"] and isinstance(part, dict) and part.get("type") in AUDIO_PART_TYPES)
-        or (takes["video"] and _real_group_path(content, i)) for i, part in enumerate(content))
+    return clip.parts if _durable_content(clip.parts) == saved else None
 
 
 def replay_newest_clips(agent: Any, api_messages: list[dict[str, Any]]) -> None:
-    """``build_api_messages`` hook, after the images: on the wire copy, the newest user message that holds audio
-    or video gets it back; every other saved clip the model could have taken becomes a "not visible" note."""
-    from agent.audio_eviction_policy import audio_marker, video_marker
+    """Restore the newest frame groups, including their soundtracks, before standalone audio."""
+    from agent.audio_eviction_policy import video_marker
+    from agent.transports.video_read import _real_group_path
     from agent.media_input import decide_media_input_mode
     from hermes_cli.config import load_config_readonly
 
     users = [m for m in api_messages if m.get("role") == "user"]
-    if not any(_saved_clips(_row_text(m.get("content")), {"audio": True, "video": True}) for m in users):
+    held = agent.__dict__.setdefault("_clip_replay", {})
+    earlier, held["parts"] = held.get("parts", {}), {}
+    if not any(_VIDEO_LABEL_RE.search(_row_text(m.get("content"))) for m in users):
         return
     cfg = load_config_readonly()
-    takes = {kind: decide_media_input_mode(
-        kind, (getattr(agent, "provider", "") or "").strip(), (getattr(agent, "model", "") or "").strip(), cfg,
+    if decide_media_input_mode(
+        "video", (getattr(agent, "provider", "") or "").strip(), (getattr(agent, "model", "") or "").strip(), cfg,
         requested_provider=getattr(agent, "requested_provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
-    ) == "native" for kind in ("audio", "video")}
-    held = agent.__dict__.setdefault("_clip_replay", {})
+        base_url=getattr(agent, "base_url", "") or "",
+    ) != "native":
+        return
     attached = _attached_in_chat(agent, held)
     too_large = held.setdefault("too_large", set())
-    earlier, held["parts"] = held.get("parts", {}), {}
     newest = True
     for msg in reversed(users):
-        text = _row_text(msg.get("content"))
-        live = _holds_live_clip(msg.get("content"), takes)
-        clips = [] if live else _saved_clips(text, takes)
-        restore = newest and any(path in attached for _, _, _, path, _ in clips)
-        rebuilt: dict[str, Any] = {}
-        for _, _, kind, path, saved in clips:
+        content = msg.get("content")
+        live = isinstance(content, list) and any(_real_group_path(content, i) for i in range(len(content)))
+        lines = _row_text(content).split("\n")
+        clips = [] if live else _saved_videos(lines)
+        restore = newest and any(path in attached for _, _, path in clips)
+        rebuilt = []
+        for start, end, path in clips:
+            saved = "\n".join(lines[start:end])
             parts = None
             if restore and path in attached and (*_route(agent), saved) not in too_large:
                 if not earlier.get(saved) or not Path(path).is_file():  # the kept copy may have expired since
-                    earlier[saved] = _rebuild_clip(kind, path, saved)
+                    earlier[saved] = _rebuild_clip(path, saved)
                 parts = held["parts"][saved] = earlier[saved]
-            rebuilt[saved] = parts or [(audio_marker if kind == "audio" else video_marker)(_NOT_VISIBLE, path)]
+            rebuilt.append((start, end, parts or [video_marker(_NOT_VISIBLE, path)]))
         if clips:
-            msg["content"] = _with_clips(msg["content"], clips, rebuilt)
+            msg["content"] = _with_clips(content, rebuilt)
         newest = newest and not (live or restore)
 
 
@@ -459,20 +474,20 @@ def recover_replay_too_large(agent: Any, status_code: Any, api_messages: Any) ->
     held = getattr(agent, "_clip_replay", None) or {}
     dropped = False
     for saved, parts in list(held.get("parts", {}).items()) if status_code == 413 else ():
-        video = _VIDEO_LABEL_RE.match(saved)
-        hint = video or _AUDIO_HINT_RE.fullmatch(saved)
+        video = saved.startswith('[Video ')
+        hint = _VIDEO_LABEL_RE.match(saved) or _AUDIO_HINT_RE.fullmatch(saved) or re.fullmatch(
+            r'\[Video attached at: (?P<path>.+)\]', saved)
         if not parts or not hint:
             continue
         for msg in api_messages:
             content = msg.get("content")
-            at = _find_parts(content, parts) if msg.get("role") == "user" and isinstance(content, list) else None
+            at = _find_parts(content, parts) if msg.get("role") in {"user", "tool"} and isinstance(content, list) else None
             if at is not None:
                 note = (video_marker if video else audio_marker)(_NOT_VISIBLE, hint["path"])
                 msg["content"] = [*content[:at], note, *content[at + len(parts):]]
                 held["too_large"].add((*_route(agent), saved))
-                held["parts"].pop(saved)
+                held["parts"].pop(saved, None)
                 dropped = True
-                break
     return dropped
 
 
@@ -480,34 +495,34 @@ def _find_parts(content: list, parts: list[dict[str, Any]]) -> Optional[int]:
     """Where *parts* sit in *content*. Frames match by type alone: an earlier recovery may have shrunk them."""
     def key(part: Any) -> Any:
         kind = part.get("type") if isinstance(part, dict) else None
-        return kind if kind in _IMAGE_PART_TYPES else (kind, part.get("text"), part.get("input_audio")) if kind else None
+        return kind if kind in _IMAGE_PART_TYPES else (kind, part.get("text"), part.get("input_audio"), part.get('video_url')) if kind else None
 
     want = [key(p) for p in parts]
     return next((i for i in range(len(content) - len(want) + 1) if [key(p) for p in content[i:i + len(want)]] == want), None)
 
 
-def _with_clips(content: Any, clips: list, rebuilt: dict[str, list]) -> Any:
+def _with_clips(content: Any, clips: list[tuple[int, int, list]]) -> Any:
     """*content* with each clip's saved lines replaced by its rebuilt parts, or by its note in the same text."""
     line = 0
     out: list[dict[str, Any]] = []
     for part in [{"type": "text", "text": content}] if isinstance(content, str) else content:
-        if not isinstance(part.get("text"), str):
+        if not isinstance(part, dict) or not isinstance(part.get("text"), str):
             out.append(part)
             continue
         lines, run = part["text"].split("\n"), []
         done = 0
-        for start, end, _, _, saved in clips:
+        for start, end, parts in clips:
             if not line <= start < line + len(lines):
                 continue
             run += lines[done:start - line]
             done = end - line
-            if rebuilt[saved][0]["type"] == "text" and len(rebuilt[saved]) == 1:
-                run.append(rebuilt[saved][0]["text"])
+            if parts[0]["type"] == "text" and len(parts) == 1:
+                run.append(parts[0]["text"])
                 continue
             out += [{"type": "text", "text": "\n".join(run)}] if run else []
-            out += copy.deepcopy(rebuilt[saved])
+            out += copy.deepcopy(parts)
             run = []
         run += lines[done:]
         out += [{"type": "text", "text": "\n".join(run)}] if run else []
         line += len(lines)
-    return out[0]["text"] if isinstance(content, str) and len(out) == 1 else out
+    return out[0]["text"] if isinstance(content, str) and len(out) == 1 and out[0].get('type') == 'text' else out

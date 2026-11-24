@@ -67,6 +67,33 @@ def _live(text, **paths):
     return parts
 
 
+@pytest.mark.parametrize('keep', [0, 1, 3])
+def test_duration_audio_shares_the_configured_window(chat, monkeypatch, keep):
+    monkeypatch.setattr('hermes_cli.config.load_config_readonly', lambda: {'audio': {'replay_recent_audio': keep}})
+    clips = [_live('listen', audio_paths=[chat.attach(f'{n}.wav', bytes([n]) * 50)]) for n in range(2)]
+    for clip in clips:
+        chat.say(clip)
+    rows = chat.request(provider='openai', model='gpt-audio')[1][:-1]
+    for i, row in enumerate(rows):
+        if i >= len(rows) - keep:
+            assert row == clips[i]
+        else:
+            assert isinstance(row, str) and 'not visible in this request' in row
+
+
+def test_raw_and_transcoded_audio_rebuild_in_order_and_require_exact_duration(chat):
+    raw = _live('compare', audio_paths=[chat.attach('raw.ogg')], gemini_native=('audio',))
+    fallback = _live('compare', audio_paths=[chat.attach('fallback.aac', b'w' * 50)])
+    assert fallback[1]['input_audio']['format'] == 'mp3'
+    raw[0]['text'] += '\n' + fallback[0]['text'].splitlines()[-1]
+    raw.append(fallback[1])
+    chat.say(raw)
+    chat.say(_durable_content(fallback).replace(' | ', ' | wrong '))
+    rows = chat.request(provider='google', model='gemini-2.5-flash')[1]
+    assert rows[0] == raw
+    assert 'not visible in this request' in rows[1]
+
+
 def test_the_newest_message_with_clips_is_resent_exactly_and_older_ones_say_so(chat):
     first = _live("what happens?", video_paths=[old := chat.attach("old.mp4", b"old")])
     mixed = _live("compare", images=[chat.attach("p.png", _PNG)], audio_paths=[chat.attach("a.wav", b"w" * 50)],
