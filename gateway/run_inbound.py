@@ -26,6 +26,7 @@ from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
+from gateway.run_inbound_audio import native_audio_event
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 from gateway.run_inbound_moa import GatewayInboundMoaMixin
 from gateway.run_inbound_native_media import GatewayInboundNativeMediaMixin, consume_native_media
@@ -1815,6 +1816,13 @@ class GatewayInboundMixin(
         message_text, attached = rendered
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
+        if await asyncio.to_thread(native_audio_event, self, event, session_key):
+            # Voice notes share the audio-file admission and one-shot media buffer.
+            from gateway.run_inbound_audio import event_audio_paths
+            audio_file_paths = list(dict.fromkeys([*audio_file_paths, *event_audio_paths(event)]))
+            audio_paths = []
+            # A previous busy attempt's STT memo must not replace this native turn's caption.
+            message_text = self._prefix_inbound_sender_context(event, source, event.text or '')
         if image_paths:
             enriched = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
             message_text = record_vision_note(event, message_text, enriched, image_paths)

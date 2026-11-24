@@ -1199,24 +1199,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         ctx = self._ctx
         from gateway.session_api_turn import api_execution
         api = api_execution.get()
-        if api is not None and isinstance(api.get('content'), list):
-            return api['content']
+        if api is not None:
+            return api['content'] if isinstance(api.get('content'), list) else ctx.message
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
         from gateway.run_inbound_native_media import consume_native_media, native_media_run_content
-        if media := consume_native_media(self._runner, ctx.session_key or ""):  # audio files / videos
-            return native_media_run_content(self, ctx.message, native_imgs, media)
-        if not native_imgs:
-            return ctx.message
-        try:
-            from agent.image_routing import build_native_content_parts
-            parts, skipped = build_native_content_parts(ctx.message, native_imgs)
-            if skipped:
-                logger.warning("Native image attachment: skipped %d unreadable path(s): %s", len(skipped), skipped)
-            if any(p.get("type") == "image_url" for p in parts):
-                return parts
-        except Exception as exc:
-            logger.warning("Native image attachment failed, falling back to text: %s", exc)
-        return ctx.message
+        media = consume_native_media(self._runner, ctx.session_key or "")
+        return native_media_run_content(self, ctx.message, native_imgs, media)
 
     def _run_conversation_with_approval(self, agent, agent_history, observed_group_context,
                                         persist_user_message_override, persist_user_timestamp_override):

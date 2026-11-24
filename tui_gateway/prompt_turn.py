@@ -265,7 +265,8 @@ def _route_turn_images(agent, prompt: Any, attachments: list[str]) -> Any:
         modes["image"] = decide_image_input_mode(_provider, _model, cfg, requested_provider=requested)
         for kind in ("audio", "video"):
             modes[kind] = decide_media_input_mode(
-                kind, _provider, _model, cfg, requested_provider=requested, api_mode=api_mode)
+                kind, _provider, _model, cfg, requested_provider=requested, api_mode=api_mode,
+                base_url=getattr(agent, "base_url", "") or "")
         if api_mode == "codex_app_server":
             modes = dict.fromkeys(modes, "text")
     except Exception as _img_exc:  # health: allow BLE001 -- routing must degrade to path notes, never drop the turn
@@ -278,11 +279,12 @@ def _route_turn_images(agent, prompt: Any, attachments: list[str]) -> Any:
     text_images = [i for i in images if i not in native_images]
     if native_images or native_audio or native_video:
         try:
-            from agent.media_input import build_native_media_parts
+            from agent.media_input import build_native_media_parts, gemini_native_kinds
             parts, skipped = build_native_media_parts(
                 _media_ref_text(prompt, text_audio, text_video) if (text_audio or text_video) else prompt,
                 native_images, audio_paths=native_audio, video_paths=native_video,
-                video_audio=modes["audio"] == "native")
+                video_audio=modes["audio"] == "native",
+                gemini_native=gemini_native_kinds(_provider, _model, getattr(agent, "base_url", "") or ""))
             for path, reason in skipped:
                 print(f"[tui_gateway] native attachment skipped ({reason}): {path}", file=sys.stderr)
             if (notes := _media_ref_notes([p for p, _ in skipped if p in native_audio],

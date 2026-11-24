@@ -2037,6 +2037,17 @@ Separate from `auxiliary.vision` (which picks the describer model): when the *ma
 `sessions.cjk_fts` enables the optional locally installed CJK FTS5 tokenizer/index
 when available (default `true`); `false` disables loading and serving that index.
 
+### Native audio input
+
+`agent.audio_input_mode` defaults to `auto`; `auto` and `native` send inbound
+voice/audio directly to known audio-capable main models, while unsupported models
+fall back to the existing voice STT path. `text` forces that transcription path.
+`audio.replay_recent_audio` defaults to `3` (`0` = off), reattaching retained native
+clips on database-rebuilt turns in cache-preserving batches. The `audio_listen`
+tool explicitly loads local audio into the main model or returns STT text when
+native audio is unavailable. See [Voice Mode → Native audio input and local files](./features/voice-mode.md#native-audio-input-and-local-files)
+for formats, retention, prompt overrides, and model-switch behavior.
+
 ### Limiting auxiliary concurrency
 
 `max_concurrency` caps in-flight LLM calls for auxiliary tasks such as `compression` and `title_generation` across the whole process. `auxiliary.vision.max_concurrency` is excluded: it already controls only vision's CPU-bound image encode/resize workers, not LLM requests. This is most useful when:

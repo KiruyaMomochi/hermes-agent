@@ -35,7 +35,7 @@ import contextlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Collection, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -144,9 +144,24 @@ def lookup_supports_audio(provider: str, model: str, cfg: Optional[dict[str, Any
     return None if info is None else info.supports_audio_input()
 
 
+def is_gemini_media_route(provider: str, model: str, base_url: str = "") -> bool:
+    """Native Gemini wire plus a known multimodal slug, including custom proxies."""
+    from agent.audio_routing import supports_native_audio
+    from agent.gemini_urls import is_native_gemini_route
+
+    slug = (model or "").lower().rsplit("/", 1)[-1]
+    return (slug.startswith("gemini-") and supports_native_audio(provider, model)
+            and is_native_gemini_route(base_url, provider))
+
+
+def gemini_native_kinds(provider: str, model: str, base_url: str = "") -> tuple[str, ...]:
+    """Kinds this route takes as original Gemini containers."""
+    return ("audio",) if is_gemini_media_route(provider, model, base_url) else ()
+
+
 def decide_media_input_mode(
     kind: str, provider: str, model: str, cfg: Optional[dict[str, Any]], *,
-    requested_provider: str = "", api_mode: str = "",
+    requested_provider: str = "", api_mode: str = "", base_url: str = "",
 ) -> str:
     """``"native"`` or ``"text"`` for an ``audio`` or ``video`` attachment this turn.
 
@@ -156,6 +171,8 @@ def decide_media_input_mode(
     """
     agent_cfg = cfg.get("agent") if isinstance(cfg, dict) else None
     configured = _coerce_mode(agent_cfg.get(f"{kind}_input_mode") if isinstance(agent_cfg, dict) else None)
+    if kind in gemini_native_kinds(provider, model, base_url):
+        return "text" if configured == "text" else "native"
     if api_mode == "codex_app_server" or (kind == "audio" and (api_mode or "") not in _AUDIO_API_MODES):
         return "text"
     if configured != "auto":
@@ -168,8 +185,9 @@ def decide_media_input_mode(
         extra = {"requested_provider": requested_provider} if requested_provider else {}
         return "native" if _lookup_supports_vision(provider, model, cfg, **extra) is True else "text"
     if kind == "audio":
-        verdict = lookup_supports_audio(provider, model, cfg, requested_provider=requested_provider)
-        return "native" if verdict is True else "text"
+        from agent.audio_routing import supports_native_audio
+
+        return "native" if supports_native_audio(provider, model, cfg or {}, requested_provider=requested_provider) else "text"
     return "text"
 
 
@@ -320,6 +338,29 @@ def _wav_seconds(p: Path) -> Optional[float]:
     return None
 
 
+def prepare_gemini_audio(path: str | Path) -> PreparedMedia:
+    """Keep Gemini's original container, with the fork's bounded 20 MiB read."""
+    from agent.audio_routing import audio_file_part
+
+    try:
+        part = audio_file_part(Path(path))
+    except (ValueError, OSError) as exc:
+        raise MediaUnavailable(str(exc)) from exc
+    return PreparedMedia("audio", str(path), [part], f"[Audio attached at: {path}]")
+
+
+def _gemini_container_first(
+    native: Callable[[str], PreparedMedia], fallback: Callable[[str], PreparedMedia],
+) -> Callable[[str], PreparedMedia]:
+    """The original container, else upstream's transcode or frames (unsupported container, over 20 MiB)."""
+    def prepare(path: str) -> PreparedMedia:
+        try:
+            return native(path)
+        except MediaUnavailable:
+            return fallback(path)
+    return prepare
+
+
 def prepare_audio(path: str | Path) -> PreparedMedia:
     """One ``input_audio`` part for an audio file. WAV/MP3 under the size cap pass through untouched;
     anything else is converted to MP3. Raises :class:`MediaUnavailable` past 20 minutes, when the length
@@ -437,18 +478,26 @@ def build_native_media_parts(
     audio_paths: Iterable[str] = (),
     video_paths: Iterable[str] = (),
     video_audio: bool = True,
+    gemini_native: Collection[str] = (),
     image_urls: Optional[list[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """``content`` for a user turn with images, audio and video. Images go through
     :func:`agent.image_routing.build_native_content_parts`; each clip adds a hint line to the one text
     part and its parts after the images. Returns ``(parts, skipped)`` with ``skipped`` as
-    ``(path, reason)`` for every attachment that could not be sent, so the caller can say why."""
+    ``(path, reason)`` for every attachment that could not be sent, so the caller can say why.
+    Kinds in *gemini_native* keep their original container (:func:`gemini_native_kinds`)."""
     from agent.image_routing import build_native_content_parts
 
+    def video_frames(path: str) -> PreparedMedia:
+        return prepare_video(path, include_audio=video_audio)
+
+    audio_prep: Callable[[str], PreparedMedia] = prepare_audio
+    video_prep: Callable[[str], PreparedMedia] = video_frames
+    if "audio" in gemini_native:
+        audio_prep = _gemini_container_first(prepare_gemini_audio, audio_prep)
     prepared: list[PreparedMedia] = []
     skipped: list[tuple[str, str]] = []
-    jobs = [(a, lambda x: prepare_audio(x)) for a in audio_paths]
-    jobs += [(v, lambda x: prepare_video(x, include_audio=video_audio)) for v in video_paths]
+    jobs = [(a, audio_prep) for a in audio_paths] + [(v, video_prep) for v in video_paths]
     for raw, prep in jobs:
         try:
             prepared.append(prep(raw))
@@ -464,7 +513,10 @@ def build_native_media_parts(
         sep = "\n" if rest else "\n\n"
         head = {"type": "text", "text": f"{parts[0]['text']}{sep}{hints}"}
     else:
-        head, rest = {"type": "text", "text": f"{_DEFAULT_MEDIA_CAPTION}\n\n{hints}"}, []
+        from agent.prompt_builder import AUDIO_ONLY_CAPTION
+        # Caption-less audio takes the overridable AUDIO_ONLY_CAPTION on every route.
+        caption = AUDIO_ONLY_CAPTION if all(m.kind == "audio" for m in prepared) else _DEFAULT_MEDIA_CAPTION
+        head, rest = {"type": "text", "text": f"{caption}\n\n{hints}"}, []
     return [head, *rest, *(part for m in prepared for part in m.parts)], skipped
 
 
@@ -484,7 +536,8 @@ def audio_context_tokens(msg: Any) -> int:
 
 # ── Clip durations (one source for the audio budget and the context estimate) ──
 
-_AUDIO_HINT_RE = re.compile(r"\[Audio attached at: (.+?) \| ([^\]\n]*)\]")
+# Gemini-native clips carry no duration suffix; fork audio replay reads both shapes.
+_AUDIO_HINT_RE = re.compile(r"\[Audio attached at: (.+?)(?: \| ([^\]\n]*))?\]")
 _MEDIA_HINT_RE = re.compile(r"\[(?:Audio|Video) attached at: (.+?) \| ([^\]\n]*)\]")
 _DURATION_RE = re.compile(r"^(?:(\d+)m)?(\d+(?:\.\d+)?)s$")
 

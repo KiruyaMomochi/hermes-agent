@@ -21,7 +21,7 @@ def _make_runner(modes) -> GatewayRunner:
     runner._model = "gpt-6.3-astra"
     runner._base_url = None
     runner._decide_image_input_mode = lambda **_: "native"
-    runner._decide_media_input_modes = lambda **_: modes
+    runner._decide_media_input_modes = lambda **_: (*modes, ())
     return runner
 
 

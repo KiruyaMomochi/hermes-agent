@@ -4,7 +4,7 @@ When the session's model takes audio/video natively (``agent.media_input.decide_
 the clips are buffered per session key next to the native image paths and turned into wire parts at
 ``run_conversation`` (``agent.media_input.build_native_media_parts``, on the agent worker thread since it
 runs ffmpeg). Otherwise, and for every clip that cannot be prepared, the existing path note stays.
-Voice notes never come here: they keep going through STT.
+Voice notes use the same audio admission when the model takes audio natively.
 """
 
 from __future__ import annotations
@@ -17,20 +17,21 @@ from typing import Any, Optional
 logger = logging.getLogger("gateway.run")
 
 
-def _session_route(runner, source, session_key: Optional[str], cfg: dict) -> tuple[str, str, str, str]:
-    """``(provider, model, requested_provider, api_mode)`` the upcoming turn will use."""
+def _session_route(runner, source, session_key: Optional[str], cfg: dict) -> tuple[str, str, str, str, str]:
+    """Provider, model, requested provider, API mode and base URL of the upcoming turn."""
     from agent.auxiliary_client import _read_main_model, _read_main_provider
 
-    provider = model = requested = api_mode = ""
+    provider = model = requested = api_mode = base_url = ""
     try:
         turn_model, runtime_kwargs = runner._resolve_session_agent_runtime(
             source=source, session_key=session_key, user_config=cfg)
         rk = runtime_kwargs if isinstance(runtime_kwargs, dict) else {}
         model = turn_model.strip() if isinstance(turn_model, str) else ""
         provider, requested, api_mode = (str(rk.get(k) or "").strip() for k in ("provider", "requested_provider", "api_mode"))
+        base_url = str(rk.get("base_url") or "")
     except Exception as exc:
         logger.debug("media_input: session runtime resolution failed, falling back to config: %s", exc, exc_info=True)
-    return provider or _read_main_provider(), model or _read_main_model(), requested, api_mode
+    return provider or _read_main_provider(), model or _read_main_model(), requested, api_mode, base_url
 
 
 def _settle_video_kind(audio_file_paths: list[str], video_paths: list[str]) -> tuple[list[str], list[str]]:
@@ -45,20 +46,21 @@ def _settle_video_kind(audio_file_paths: list[str], video_paths: list[str]) -> t
 
 
 class GatewayInboundNativeMediaMixin:
-    def _decide_media_input_modes(self, *, source=None, session_key: Optional[str] = None) -> tuple[str, str]:
-        """``(audio_mode, video_mode)``, each ``"native"`` or ``"text"``, for the session's turn model."""
+    def _decide_media_input_modes(self, *, source=None, session_key: Optional[str] = None) -> tuple[str, str, tuple[str, ...]]:
+        """``(audio_mode, video_mode, gemini_native)`` for the session's turn model: each mode is
+        ``"native"`` or ``"text"``; ``gemini_native`` names the kinds kept as original Gemini containers."""
         try:
-            from agent.media_input import decide_media_input_mode
+            from agent.media_input import decide_media_input_mode, gemini_native_kinds
             from hermes_cli.config import load_config
 
             cfg = load_config()
-            provider, model, requested, api_mode = _session_route(self, source, session_key, cfg)
+            provider, model, requested, api_mode, base_url = _session_route(self, source, session_key, cfg)
             audio, video = (decide_media_input_mode(kind, provider, model, cfg, requested_provider=requested,
-                                                    api_mode=api_mode) for kind in ("audio", "video"))
-            return audio, video
+                                                    api_mode=api_mode, base_url=base_url) for kind in ("audio", "video"))
+            return audio, video, gemini_native_kinds(provider, model, base_url)
         except Exception as exc:
             logger.debug("media_input: decision failed, falling back to text: %s", exc, exc_info=True)
-            return "text", "text"
+            return "text", "text", ()
 
     async def _route_inbound_native_media(
         self, source, session_key: str, audio_file_paths: list[str], video_paths: list[str],
@@ -69,13 +71,14 @@ class GatewayInboundNativeMediaMixin:
             return audio_file_paths, video_paths
         if video_paths:  # a client's video/* MIME comes from the extension; the streams decide (ffprobe: off-loop)
             audio_file_paths, video_paths = await asyncio.to_thread(_settle_video_kind, audio_file_paths, video_paths)
-        audio_mode, video_mode = await asyncio.to_thread(
+        audio_mode, video_mode, gemini_native = await asyncio.to_thread(
             self._decide_media_input_modes, source=source, session_key=session_key)
         native_audio = list(audio_file_paths) if audio_mode == "native" else []
         native_video = list(video_paths) if video_mode == "native" else []
         if native_audio or native_video:
             self._session_state(session_key).persistent.native_media = {  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                "audio": native_audio, "video": native_video, "video_audio": audio_mode == "native"}
+                "audio": native_audio, "video": native_video, "video_audio": audio_mode == "native",
+                **({"gemini_native": gemini_native} if gemini_native else {})}
             logger.info("Media routing: native. %d audio file(s), %d video(s) will be attached inline.",
                         len(native_audio), len(native_video))
         return ([] if native_audio else audio_file_paths), ([] if native_video else video_paths)
@@ -101,7 +104,8 @@ def native_media_run_content(turn, message: Any, image_paths: list[str], media: 
     audio, video = list(media.get("audio") or ()), list(media.get("video") or ())
     try:
         parts, skipped = build_native_media_parts(
-            message, image_paths, audio_paths=audio, video_paths=video, video_audio=bool(media.get("video_audio", True)))
+            message, image_paths, audio_paths=audio, video_paths=video, video_audio=bool(media.get("video_audio", True)),
+            gemini_native=media.get("gemini_native", ()))
     except Exception as exc:  # never drop the attachments: fall back to the path notes
         # Exception text can carry the user's file paths: only the type at WARNING (gateway logs are shared).
         logger.warning("Native media attachment failed (%s), falling back to path notes", type(exc).__name__)

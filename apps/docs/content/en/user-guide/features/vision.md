@@ -219,7 +219,7 @@ Which auxiliary model handles the text-description path is configurable under `a
 
 ### Audio files and videos
 
-Models that take audio natively (for example GPT-6.3 Astra on the OpenAI API, a Codex subscription, Nous Portal or OpenRouter) receive attached audio files as real audio. They can hear tone, music and background sound, not only the words. A video reaches any vision-capable model as up to 32 evenly spaced, timestamped frames. Its soundtrack rides along as audio when the model also takes audio. Voice notes keep going through speech-to-text.
+Models that take audio natively (for example GPT-6.3 Astra on the OpenAI API, a Codex subscription, Nous Portal or OpenRouter) receive attached audio files as real audio. They can hear tone, music and background sound, not only the words. A video reaches any vision-capable model as up to 32 evenly spaced, timestamped frames. Its soundtrack rides along as audio when the model also takes audio. Voice notes also go native on audio-capable models in auto/native mode; text mode keeps speech-to-text. Native Gemini routes, including custom proxies, receive original audio/video containers instead of transcoded audio or sampled frames, with bounded 20 MiB reads.
 
 Two `config.yaml` keys choose the path, with the same values as `agent.image_input_mode`:
 

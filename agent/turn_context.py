@@ -1668,6 +1668,10 @@ def build_api_messages(
     # images on this wire copy (vision.replay_recent_images; native image input only).
     from agent.image_replay import replay_for_agent
     replay_for_agent(agent, api_messages)
+    from agent.audio_replay import replay_for_agent as replay_audio_for_agent
+    from agent.tool_audio import prepare_tool_audio_for_api
+    replay_audio_for_agent(agent, api_messages)
+    prepare_tool_audio_for_api(agent, api_messages)
 
     # Reuse route-scoped image shrinks from an earlier 413/400 recovery on this agent so later
     # tool iterations and replayed turns keep a stable prompt-cache prefix without re-rejecting.

@@ -234,20 +234,30 @@ def prepare_audio_for_route(agent: Any, api_messages: list) -> list:
 
 
 def _prepare_audio_for_route(agent: Any, api_messages: list) -> list:
-    from agent.media_input import decide_media_input_mode
+    from agent.media_input import decide_media_input_mode, is_gemini_media_route
     from hermes_cli.config import load_config
 
     cfg = load_config()
+    # Text mode controls admission, not an explicit audio_listen/video_analyze request.
+    # Capability checks and forced-native semantics still apply at the send seam.
+    agent_cfg = cfg.get("agent") or {}
+    cfg = {**cfg, "agent": {**agent_cfg, **{
+        key: "auto" for key in ("audio_input_mode", "video_input_mode") if agent_cfg.get(key) == "text"}}}
     route = dict(provider=(getattr(agent, "provider", "") or "").strip(), model=(getattr(agent, "model", "") or "").strip())
+    base_url = getattr(agent, "base_url", "") or ""
     if decide_media_input_mode("video", route["provider"], route["model"], cfg,
-                               requested_provider=getattr(agent, "requested_provider", "") or "") != "native":
+                               requested_provider=getattr(agent, "requested_provider", "") or "",
+                               base_url=base_url) != "native":
         api_messages, _ = collapse_video_groups(api_messages, "this model does not take video input")
     takes_audio = decide_media_input_mode(
         "audio", route["provider"], route["model"], cfg,
         requested_provider=getattr(agent, "requested_provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
+        base_url=base_url,
     ) == "native"
     if not takes_audio:
         return strip_audio_parts(api_messages)[0]
+    if is_gemini_media_route(route["provider"], route["model"], base_url):
+        return api_messages
     return retire_outbound_audio(
         api_messages, outbound_retired_audio_keys(agent), budget_seconds=outbound_audio_budget_seconds(agent)
     )[0]
