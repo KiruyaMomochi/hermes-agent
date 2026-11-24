@@ -26,6 +26,7 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from gateway.run_busy import approval_input_words
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
+from gateway.run_inbound_audio import consume_audio_paths, event_audio_paths, native_audio_event
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 from gateway.run_inbound_moa import GatewayInboundMoaMixin
 from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
@@ -1803,8 +1804,15 @@ class GatewayInboundMixin(
         # First, on the sender's own text: nothing added below (history, notes, quotes) is read for references.
         if (attached := await authored_reference_context(self, event, source, session_key)) is None:
             return None
+        consume_audio_paths(self, session_key)
+
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
+        if await asyncio.to_thread(native_audio_event, self, event, session_key):
+            self._session_state(session_key).persistent.native_audio_paths = event_audio_paths(event)
+            audio_paths, audio_file_paths = [], []
+            # A previous busy attempt's STT memo must not replace this native turn's caption.
+            message_text = self._prefix_inbound_sender_context(event, source, event.text or '')
         if image_paths:
             enriched = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
             message_text = record_vision_note(event, message_text, enriched, image_paths)
