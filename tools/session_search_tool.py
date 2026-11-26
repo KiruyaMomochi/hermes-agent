@@ -648,16 +648,6 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
             continue
         seen_sessions.setdefault(resolved_sid, r)
-    # The asking session's own rows (its prompt, the query it just wrote) and earlier recall
-    # calls often hold the only all-terms match. They are skipped above, but their presence kept
-    # the store's any-term fallback (which runs only on zero rows) from firing, so a fresh
-    # question found nothing. Retry once with an explicit OR query: the retry's query contains
-    # OR, so the store's any_term_query returns None for it and it cannot recurse again. A hidden-lineage
-    # disclosure is kept as the answer instead: those rows ARE the match.
-    if not seen_sessions and not title_result and not hidden_rows and relaxed_from is None and (
-            any_term := _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")):
-        return _discover(persistence, any_term, role_filter, limit, sort, detail, current_session_id,
-                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query)
     for lineage_root, hit in seen_sessions.items():
         if hit is None:
             continue
@@ -962,6 +952,20 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
               "means you've hit that end of the session."), **extra)
 
 
+def _with_agy(payload, persistence, profile, limit, **options):
+    if (profile or "").strip() not in ("", "default") or _cross_profile_reads_confined():
+        return payload
+    from tools.agy_sessions import merge
+    def started(entry):
+        meta = _get_session_meta(persistence, entry["session_id"])
+        return _coerce_started_ts(meta.started_at) if meta else None
+    def hydrate(entry):
+        hit = SearchHit(session_id=entry["session_id"], message_id=entry["match_message_id"],
+                        role=entry["matched_role"], snippet=entry["snippet"])
+        return _hydrate_hit(persistence, entry["session_id"], hit, "full")
+    return merge(payload, limit=limit, redact=redact_derived_text, started=started, hydrate=hydrate, **options)
+
+
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
               after=None, before=None, exclude_session_ids=None) -> str:
@@ -976,7 +980,8 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     # Browse lists enough recent sessions to pick from; discovery returns a few ranked hits.
     limit = _clamp_int(limit, 3 if has_query else 10, 1, 10)
     if not has_query:
-        return _list_recent_sessions(persistence, limit, current_session_id, link_profile=profile)
+        return _with_agy(_list_recent_sessions(persistence, limit, current_session_id, link_profile=profile),
+                         persistence, profile, limit, current_session_id=current_session_id)
     sort_norm = sort.strip().lower() if isinstance(sort, str) else None
     try:
         after_ts, before_ts = _parse_iso_bound(after), _parse_iso_bound(before)
@@ -988,10 +993,25 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     if sid:
         return _search_session(persistence, sid, query.strip(), roles, limit, sort_norm, detail, current_session_id,
                                profile, after_ts=after_ts, before_ts=before_ts)
-    return _discover(
-        persistence=persistence, query=query.strip(), limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
-        current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
-        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids))
+    def discover(search_query, relaxed_from=None):
+        payload = _discover(
+            persistence=persistence, query=search_query, limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
+            current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
+            exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), relaxed_from=relaxed_from)
+        return _with_agy(payload, persistence, profile, limit, role_filter=role_filter, sort=sort_norm,
+                         after_ts=after_ts, before_ts=before_ts, current_session_id=current_session_id,
+                         exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids))
+
+    payload = discover(query.strip())
+    data = json.loads(payload)
+    # Live-context/echo filtering can discard the store's only strict hits. Consider
+    # external strict hits before retrying; otherwise newer partial matches hide them.
+    # A hidden-lineage disclosure remains the answer, as in native-only discovery.
+    if data.get("success") and not data.get("count") and not data.get("hidden_same_lineage") and (
+            any_term := _quiet(lambda: persistence.search.any_term_query(query.strip()), None,
+                               "any-term rewrite failed")):
+        return discover(any_term, relaxed_from=query.strip())
+    return payload
 
 
 def session_search(query: str = "", role_filter: str | None = None, limit: int | None = None, db=None,
@@ -1011,7 +1031,12 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         if emb_id:
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
-                profile = emb_profile
+                profile = emb_profile.removeprefix("@session:")
+    # External transcripts need no state.db, but share the native tenant boundary.
+    if (isinstance(session_id, str) and session_id.strip().startswith("agy:")
+            and (profile or "").strip() in ("", "default") and not _cross_profile_reads_confined()):
+        from tools.agy_sessions import read
+        return read(session_id.strip(), around_message_id, window)
     handles = ExitStack()
     try:
         # Cross-profile: swap in the named profile's store (read-only) for every shape;
