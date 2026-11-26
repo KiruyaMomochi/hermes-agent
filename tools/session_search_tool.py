@@ -514,7 +514,8 @@ def _in_scope(persistence, scope: Optional[SenderScope], session_id: Optional[st
 
 
 def _title_match_result(persistence, query: str, current_lineage_root: Optional[str],
-                        scope: Optional[SenderScope] = None) -> Optional[dict[str, Any]]:
+                        scope: Optional[SenderScope] = None, *,
+                        window: int = 5, exact_window: bool = False) -> Optional[dict[str, Any]]:
     """Discovery-shaped result when the query matches a session title, else None."""
     title_query = query.strip().strip("`'\"")  # models often quote a remembered title
     session_id = title_query and _quiet(lambda: persistence.sessions.resolve_by_title(title_query), None,
@@ -535,7 +536,8 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
                       "get_messages failed for title match %s", session_id)
     anchor_id = messages[0].id if messages else None
     view = None if anchor_id is None else _quiet(
-        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=5, bookend=3), None,
+        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=window, bookend=3 if window else 0,
+                                                       keep_roles=None if exact_window else ("user", "assistant")), None,
         "get_anchored_view failed for title match %s/%s", session_id, anchor_id)
     title = redact_derived_text((session_meta and session_meta.title) or title_query)
     # Same caps as FTS hits (_bookend / _hydrate_hit): a title match is a discovery entry too.
@@ -549,9 +551,9 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
         model=(session_meta and session_meta.model) or "unknown",
         title=title, matched_role="session_title", match_message_id=anchor_id,
         snippet=f"Session title matched: {title}",
-        bookend_start=shape(view and view.bookend_start, messages[:3]),
-        messages=shape(view and view.window, messages[:5], anchor_id, max_content_len=4000),
-        bookend_end=shape(view and view.bookend_end, messages[-3:]), messages_before=view.before if view else 0,
+        bookend_start=shape(view and view.bookend_start, messages[:3]) if window else [],
+        messages=shape(view and view.window, messages[:window + 1] if exact_window else messages[:5], anchor_id, max_content_len=4000),
+        bookend_end=shape(view and view.bookend_end, messages[-3:]) if window else [], messages_before=view.before if view else 0,
         messages_after=view.after if view else max(len(messages) - 5, 0), detail="full"),
         "_lineage_root": lineage_root}
 
@@ -610,11 +612,15 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
     return ("..." if start else "") + window + ("..." if end < len(text) else "")
 
 
-def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str) -> Optional[dict[str, Any]]:
+def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str,
+                 window: int = 5, tool_names: Optional[list[str]] = None, include_tool_results: bool = False,
+                 exact_window: bool = False) -> Optional[dict[str, Any]]:
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
-        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
+        view = persistence.messages.read_anchored_view(
+            hit_sid, msg_id, window=window, bookend=0 if tool_names or window == 0 else 3,
+            keep_roles=None if tool_names or exact_window else ("user", "assistant"))
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
         return None
@@ -623,7 +629,7 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
     session_meta, full = (_get_session_meta(persistence, hit_sid) or _get_session_meta(persistence, lineage_root),
                           result_detail == "full")
     anchor = next((m for m in view.window if m.id == msg_id), None)
-    return _discovery_entry(
+    entry = _discovery_entry(
         lineage_root, session_id=hit_sid,
         when=_format_timestamp((session_meta.started_at if session_meta is not None else None) or hit.session_started),
         source=(session_meta and session_meta.source) or hit.source,
@@ -637,6 +643,30 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
         bookend_end=_bookend(view.bookend_end) if full else [],
         messages_before=view.before, messages_after=view.after,
         detail=result_detail)
+    if tool_names:
+        entry.pop("bookend_start")
+        entry.pop("bookend_end")
+        if not anchor or not anchor.tool_calls:
+            return entry
+        target_calls = [c for c in anchor.tool_calls if c.get("function", c).get("name") in tool_names]
+        for message in entry["messages"]:
+            if message["id"] == msg_id:
+                message["tool_calls"] = _slim_tool_calls(_redact_tool_calls(target_calls), 8000)
+        if include_tool_results:
+            call_ids = {c.get("id") for c in target_calls if c.get("id")}
+            following = persistence.messages.read_around(hit_sid, msg_id, window=len(anchor.tool_calls)).window
+            results = []
+            shown = {m["id"] for m in entry["messages"]}
+            for row in following:
+                if row.id <= msg_id:
+                    continue
+                if row.role != "tool":
+                    break
+                if row.id not in shown and row.tool_call_id in call_ids:
+                    results.append(_shape_message(row, max_content_len=_SCROLL_TOOL_ROW_MAX, derived=True))
+            if results:
+                entry["tool_results"] = results
+    return entry
 
 
 def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan_limit: int, sort: Optional[str],
@@ -646,7 +676,7 @@ def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan
     A tool role sends a search down the stored-row substring route, which can't read structured content (an image
     turn's caption), so conversation roles search the word index separately. A date sort merges the two legs by
     timestamp; relevance (no score shared across the two routes) interleaves them."""
-    roles = role_filter or ["user", "assistant"]
+    roles = role_filter or (["assistant"] if narrow.get("tool_names") else ["user", "assistant"])
     groups = [g for g in ([r for r in roles if r != "tool"], [r for r in roles if r == "tool"]) if g]
     order = SearchSort(sort) if sort else SearchSort.RELEVANCE
     legs = [persistence.search.search_messages(
@@ -664,12 +694,14 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
               detail: str, current_session_id: str | None = None, link_profile: str | None = None,
               after_ts: Optional[int] = None, before_ts: Optional[int] = None,
               exclude_session_ids: Optional[list[str]] = None, relaxed_from: Optional[str] = None,
-              scope: Optional[SenderScope] = None) -> str:
+               scope: Optional[SenderScope] = None, window: int = 5, tool_names: Optional[list[str]] = None,
+               include_tool_results: bool = False, exact_window: bool = False) -> str:
     """Discovery shape: FTS5 plus adaptive or full result hydration. ``relaxed_from`` is set on the
     one any-term retry and names the query that matched only rows already in context."""
     current_lineage_root = _resolve_lineage(persistence, current_session_id) if current_session_id else None
     excluded_roots = _excluded_lineage_roots(persistence, exclude_session_ids or [])
-    title_result = _title_match_result(persistence, query, current_lineage_root, scope)
+    title_result = None if tool_names else _title_match_result(
+        persistence, query, current_lineage_root, scope, window=window, exact_window=exact_window)
     # FTS rows are time-bounded in SQL (_search_filter_clauses); the title match bypasses that
     # query, so it is the one place the window is re-checked in Python.
     if title_result:
@@ -680,7 +712,8 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             title_result = None
     raw_results, err = _loud(lambda: _search_rows(
         persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES), sender_scope=scope), "FTS5 search failed: %s", "Search failed")
+        exclude_sources=list(_HIDDEN_SESSION_SOURCES), sender_scope=scope,
+        **({"tool_names": tool_names} if tool_names else {})), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
     # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
@@ -745,24 +778,15 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             continue
         if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
             continue
-        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
+        if not tool_names and resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
             continue
         seen_sessions.setdefault(resolved_sid, r)
-    # The asking session's own rows (its prompt, the query it just wrote) and earlier recall
-    # calls often hold the only all-terms match. They are skipped above, but their presence kept
-    # the store's any-term fallback (which runs only on zero rows) from firing, so a fresh
-    # question found nothing. Retry once with an explicit OR query: the retry's query contains
-    # OR, so the store's any_term_query returns None for it and it cannot recurse again. A hidden-lineage
-    # disclosure is kept as the answer instead: those rows ARE the match.
-    if not seen_sessions and not title_result and not hidden_rows and relaxed_from is None and (
-            any_term := _quiet(lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")):
-        return _discover(persistence, any_term, role_filter, limit, sort, detail, current_session_id,
-                         link_profile, after_ts, before_ts, exclude_session_ids, relaxed_from=query, scope=scope)
     for lineage_root, hit in seen_sessions.items():
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact",
+                             window=window, tool_names=tool_names, include_tool_results=include_tool_results, exact_window=exact_window)
         if entry is not None:
             results.append(entry)
     for entry in results:
@@ -788,7 +812,9 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
 def _search_session(persistence, session_id: str, query: str, role_filter: Optional[list[str]], limit: int,
                     sort: Optional[str], detail: str, current_session_id: str | None = None,
                     profile: str | None = None, after_ts: Optional[int] = None,
-                    before_ts: Optional[int] = None, recall_scope: Optional[SenderScope] = None) -> str:
+                    before_ts: Optional[int] = None, recall_scope: Optional[SenderScope] = None,
+                    window: int = 5, tool_names: Optional[list[str]] = None,
+                    include_tool_results: bool = False, exact_window: bool = False) -> str:
     """Search-in-session shape: message search scoped in SQL to ``session_id``'s compression lineage.
 
     One result per matching message (no per-session dedup), each with a
@@ -804,7 +830,7 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
 
     def _search(scan_limit: int, **narrow):
         return _search_rows(persistence, query, role_filter, scan_limit, sort, after_ts, before_ts,
-                            sender_scope=recall_scope, **narrow)
+                            sender_scope=recall_scope, **({"tool_names": tool_names} if tool_names else {}), **narrow)
     # The own leg needs no Python filtering, so `limit` rows suffice; the other leg over-fetches for the guard.
     own_sid = current_session_id if current_session_id in scope else None
     own, err = (_loud(lambda: _search(limit, compacted_in_session=own_sid), "FTS5 search failed: %s", "Search failed")
@@ -836,7 +862,8 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
             continue
         hits.append(r)
     results = [entry for i, r in enumerate(hits) if (entry := _hydrate_hit(
-        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact")) is not None]
+        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact",
+        window=window, tool_names=tool_names, include_tool_results=include_tool_results, exact_window=exact_window)) is not None]
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], profile)
     extra: dict[str, Any] = {"session_id": session_id}
@@ -1039,7 +1066,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
         around_message_id = int(around_message_id)
     except (TypeError, ValueError):
         return tool_error("scroll requires integer around_message_id", success=False)
-    window = _clamp_int(window, 5, 1, 20)
+    window = _clamp_int(window, 5, 0, 20)
     # Locate the anchor BEFORE the current-lineage guard (see _anchor_in_live_context).
     anchor_state = _get_message_storage_state(persistence, around_message_id)
     owning = anchor_state.session_id if anchor_state else None
@@ -1090,13 +1117,35 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
               "means you've hit that end of the session."), **extra)
 
 
+def _with_agy(payload, persistence, profile, limit, *, scope: Optional[SenderScope] = None, **options):
+    if (scope is not None or options.get("tool_names")
+            or (profile or "").strip() not in ("", "default") or _cross_profile_reads_confined()):
+        return payload
+    from tools.agy_sessions import merge
+    def started(entry):
+        meta = _get_session_meta(persistence, entry["session_id"])
+        return _coerce_started_ts(meta.started_at) if meta else None
+    def hydrate(entry):
+        hit = SearchHit(session_id=entry["session_id"], message_id=entry["match_message_id"],
+                        role=entry["matched_role"], snippet=entry["snippet"])
+        return _hydrate_hit(persistence, entry["session_id"], hit, "full", window=options.get("window", 5))
+    return merge(payload, limit=limit, redact=redact_derived_text, started=started, hydrate=hydrate, **options)
+
+
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
-              after=None, before=None, exclude_session_ids=None, scope=None) -> str:
+              after=None, before=None, exclude_session_ids=None, scope=None, tool_name=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
     query with a session_id searches inside that session instead of reading it whole."""
     sid = session_id.strip() if isinstance(session_id, str) else ""
-    has_query = isinstance(query, str) and bool(query.strip())
+    tool_names = list(dict.fromkeys(n.strip() for n in (tool_name or "").split(",") if n.strip())) or None
+    explicit_window = window is not None
+    window = _clamp_int(window, 1 if tool_names else 5, 0, 20)
+    search_options: dict[str, Any] = dict(
+        window=window, tool_names=tool_names, exact_window=explicit_window,
+        include_tool_results=bool(tool_names) and not explicit_window)
+    query = query.strip() if isinstance(query, str) else ""
+    has_query = bool(query) or bool(tool_names)
     if sid and around_message_id is not None:
         return _scroll(persistence, sid, around_message_id, window, current_session_id, scope)
     if sid and not has_query:
@@ -1104,7 +1153,8 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     # Browse lists enough recent sessions to pick from; discovery returns a few ranked hits.
     limit = _clamp_int(limit, 3 if has_query else 10, 1, 10)
     if not has_query:
-        return _list_recent_sessions(persistence, limit, current_session_id, link_profile=profile, scope=scope)
+        return _with_agy(_list_recent_sessions(persistence, limit, current_session_id, link_profile=profile, scope=scope),
+                         persistence, profile, limit, scope=scope, current_session_id=current_session_id)
     sort_norm = sort.strip().lower() if isinstance(sort, str) else None
     try:
         after_ts, before_ts = _parse_iso_bound(after), _parse_iso_bound(before)
@@ -1112,21 +1162,38 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
         return tool_error(str(e), success=False)
     sort_norm = sort_norm if sort_norm in ("newest", "oldest") else None
     roles = ([r.strip() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None
-    detail = "full" if isinstance(detail, str) and detail.strip().lower() == "full" else "adaptive"
+    full = tool_names or explicit_window or (isinstance(detail, str) and detail.strip().lower() == "full")
+    detail = "full" if full else "adaptive"
     if sid:
         return _search_session(persistence, sid, query.strip(), roles, limit, sort_norm, detail, current_session_id,
-                               profile, after_ts=after_ts, before_ts=before_ts, recall_scope=scope)
-    return _discover(
-        persistence=persistence, query=query.strip(), limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
-        current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
-        exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), scope=scope)
+                               profile, after_ts=after_ts, before_ts=before_ts, recall_scope=scope, **search_options)
+    def discover(search_query, relaxed_from=None):
+        payload = _discover(
+            persistence=persistence, query=search_query, limit=limit, sort=sort_norm, role_filter=roles, detail=detail,
+            current_session_id=current_session_id, link_profile=profile, after_ts=after_ts, before_ts=before_ts,
+            exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), relaxed_from=relaxed_from,
+            scope=scope, **search_options)
+        return _with_agy(payload, persistence, profile, limit, scope=scope, role_filter=role_filter, sort=sort_norm,
+                         after_ts=after_ts, before_ts=before_ts, current_session_id=current_session_id,
+                         exclude_session_ids=_normalize_exclude_session_ids(exclude_session_ids), window=window, tool_names=tool_names)
+
+    payload = discover(query.strip())
+    data = json.loads(payload)
+    # Live-context/echo filtering can discard the store's only strict hits. Consider
+    # external strict hits before retrying; otherwise newer partial matches hide them.
+    # A hidden-lineage disclosure remains the answer, as in native-only discovery.
+    if data.get("success") and not data.get("count") and not data.get("hidden_same_lineage") and (
+            not tool_names and (any_term := _quiet(lambda: persistence.search.any_term_query(query.strip()), None,
+                               "any-term rewrite failed"))):
+        return discover(any_term, relaxed_from=query.strip())
+    return payload
 
 
 def session_search(query: str = "", role_filter: str | None = None, limit: int | None = None, db=None,
                    current_session_id: str | None = None, session_id: str | None = None, around_message_id: int | None = None,
-                   window: int = 5, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
+                   window: int | None = None, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
                    after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None,
-                   persistence=None) -> str:
+                   persistence=None, tool_name: str | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
     from hermes_constants import get_hermes_home
@@ -1139,7 +1206,15 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         if emb_id:
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
-                profile = emb_profile
+                profile = emb_profile.removeprefix("@session:")
+    is_agy = (isinstance(session_id, str) and session_id.strip().startswith("agy:")
+              and (profile or "").strip() in ("", "default") and not _cross_profile_reads_confined())
+    config = _recall_config()
+    # External transcripts need no state.db when sender-scoped group recall is off.
+    if is_agy and not _sender_recall_enabled(config):
+        from tools.agy_sessions import read
+        return read(session_id.strip(), around_message_id, window, query=query, tool_name=tool_name, limit=limit, detail=detail,
+                    role_filter=role_filter, sort=sort)
     handles = ExitStack()
 
     # No handle: recall reads the store file ``db`` holds through its own read-only handle, or the home's
@@ -1153,7 +1228,6 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         return reader
     try:
         # The sender scope is the caller's, judged in the caller's own store before any profile swap.
-        config = _recall_config()
         scope = None
         if _sender_recall_enabled(config):
             if persistence is None:
@@ -1161,6 +1235,10 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                 if persistence is None:
                     return tool_error(format_session_db_unavailable(), success=False)
             scope = _sender_recall_scope(config, persistence, current_session_id)
+        if is_agy and scope is None:
+            from tools.agy_sessions import read
+            return read(session_id.strip(), around_message_id, window, query=query, tool_name=tool_name, limit=limit,
+                        detail=detail, role_filter=role_filter, sort=sort)
         if scope is not None and profile and str(profile).strip():
             return tool_error(f"profile '{profile}': not available from this chat", success=False)
         # Cross-profile: swap in the named profile's store (read-only) for every shape;
@@ -1178,7 +1256,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                 return tool_error(format_session_db_unavailable(), success=False)
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids, scope=scope)
+                         after=after, before=before, exclude_session_ids=exclude_session_ids, scope=scope, tool_name=tool_name)
     finally:
         _quiet(handles.close, None, "Failed to close the session_search store")
 
@@ -1301,18 +1379,29 @@ SESSION_SEARCH_SCHEMA = {
             "window": {
                 "type": "integer",
                 "description": (
-                    "Scroll shape only. Messages to return on each side of the anchor "
-                    "(anchor itself always included)."
+                    "Search and scroll: messages on each side of the anchor (0–20). "
+                    "Defaults to 5, or 1 with tool_name. An explicit window is exact; "
+                    "The anchor is always included. With tool_name and no window, matching "
+                    "parallel results outside the window appear in tool_results."
                 ),
-                "default": 5,
-                "minimum": 1,
+                "minimum": 0,
                 "maximum": 20,
+            },
+            "tool_name": {
+                "type": "string",
+                "description": (
+                    "Comma-separated exact tool names, e.g. terminal or write_file,patch. "
+                    "Search only those calls' arguments (not assistant prose or sibling calls). "
+                    "Omit query to list recent calls. Boolean substring matching; newest first "
+                    "unless sort=oldest. role_filter=tool searches named tool outputs instead. "
+                    "Returns compact windows without session bookends."
+                ),
             },
             "role_filter": {
                 "type": "string",
                 "description": (
                     "Optional. Comma-separated roles to include. Discovery defaults to "
-                    "'user,assistant' (tool output is usually noise). Pass "
+                    "'user,assistant', or 'assistant' with tool_name (call arguments). Pass "
                     "'user,assistant,tool' to include tool output (debugging tool "
                     "behaviour) or 'tool' to search tool output only."
                 ),
@@ -1339,9 +1428,9 @@ registry.register(
     toolset="session_search",
     schema=SESSION_SEARCH_SCHEMA,
     handler=lambda args, **kw: session_search(
-        query=args.get("query") or "", limit=args.get("limit"), window=args.get("window", 5),
+        query=args.get("query") or "", limit=args.get("limit"), window=args.get("window"),
         detail=args.get("detail", "adaptive"), db=kw.get("db"), current_session_id=kw.get("current_session_id"),
         **{k: args.get(k) for k in ("role_filter", "session_id", "around_message_id", "sort", "profile",
-                                    "after", "before", "exclude_session_ids")}),
+                                    "after", "before", "exclude_session_ids", "tool_name")}),
     check_fn=check_session_search_requirements,
     emoji="🔍")

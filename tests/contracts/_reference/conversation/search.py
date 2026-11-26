@@ -552,7 +552,8 @@ class InMemorySessionSearch:
                         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
                         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None,
                         before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None,
-                        compacted_in_session: Optional[str] = None, sender_scope: Optional[SenderScope] = None) -> tuple[SearchHit, ...]:
+                        compacted_in_session: Optional[str] = None, sender_scope: Optional[SenderScope] = None,
+                        tool_names: Optional[Sequence[str]] = None) -> tuple[SearchHit, ...]:
         scope = self._backend.scope
         projection = _search_fields(fields)
         if not query or not query.strip():
