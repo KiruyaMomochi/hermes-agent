@@ -1671,6 +1671,8 @@ def build_api_messages(
     from agent.audio_replay import replay_for_agent as replay_audio_for_agent
     from agent.tool_audio import prepare_tool_audio_for_api
     replay_audio_for_agent(agent, api_messages)
+    from agent.video_replay import replay_for_agent as replay_video_for_agent
+    replay_video_for_agent(agent, api_messages)
     prepare_tool_audio_for_api(agent, api_messages)
 
     # Reuse route-scoped image shrinks from an earlier 413/400 recovery on this agent so later

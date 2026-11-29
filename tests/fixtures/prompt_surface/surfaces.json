@@ -5,8 +5,9 @@
       "stable": 1836,
       "volatile": 1247
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -25,6 +26,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -37,8 +39,9 @@
       "stable": 1225,
       "volatile": 1247
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -57,6 +60,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -69,8 +73,9 @@
       "stable": 1646,
       "volatile": 1245
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -89,6 +94,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -101,8 +107,9 @@
       "stable": 2420,
       "volatile": 1243
     },
-    "tool_tokens": 10403,
+    "tool_tokens": 10703,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -121,6 +128,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -133,8 +141,9 @@
       "stable": 1225,
       "volatile": 1247
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -153,6 +162,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -165,8 +175,9 @@
       "stable": 1018,
       "volatile": 1247
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -185,6 +196,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -197,8 +209,9 @@
       "stable": 1532,
       "volatile": 1248
     },
-    "tool_tokens": 10979,
+    "tool_tokens": 11278,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -218,6 +231,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -230,8 +244,9 @@
       "stable": 1244,
       "volatile": 1248
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -250,6 +265,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -262,8 +278,9 @@
       "stable": 1330,
       "volatile": 1248
     },
-    "tool_tokens": 10323,
+    "tool_tokens": 10623,
     "tools": [
+      "audio_listen",
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
@@ -282,6 +299,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",

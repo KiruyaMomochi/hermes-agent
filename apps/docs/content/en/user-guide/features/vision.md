@@ -230,6 +230,8 @@ Two `config.yaml` keys choose the path, with the same values as `agent.image_inp
 
 A clip is converted to MP3 unless it is already WAV or MP3. A recording longer than 20 minutes is not attached: the model's limit is 20 minutes per clip, and the user is told why. To mark a custom model as audio-capable, set `supports_audio: true` next to `supports_vision` in its `models:` entry.
 
+The WAV/MP3 and 20-minute rules apply to non-Gemini routes. Native Gemini keeps the original container with a 20 MiB cap. `video.replay_user_turns` defaults to `5`: only the newest native Gemini video is replayed for that many human follow-ups (`0` keeps the current turn only), from digest-verified retained media. Missing or expired video stays a text marker.
+
 ### `vision_analyze` has the same dual behavior
 
 The `vision_analyze` tool itself follows the same routing. When the active main model is vision-capable **and** its provider supports image content inside tool results (currently the Anthropic, OpenAI, Azure-OpenAI, and Gemini 3.x stacks), `vision_analyze` short-circuits the auxiliary describer and returns the raw image pixels as a multimodal tool-result envelope. The main model sees the image natively on its next turn — no aux call, no text-summary information loss, no extra latency. One exception: an image that is already attached natively to the current user message is not re-embedded — `vision_analyze` on that same path returns a short text result saying the image is already in context (pass a `region` to zoom into part of it, which does embed the crop).

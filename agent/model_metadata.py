@@ -2370,7 +2370,8 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
     """Text tokens + images x ``image_cost``; the memo holds text and image COUNT so a recalibrated
     per-image price re-prices cached rows without invalidating them."""
     def _compute() -> tuple[int, int]:
-        return _estimate_message_tokens_without_images(msg), _count_image_tokens(msg, 1)
+        videos = sum(_count_parts(msg.get(key), {"video_url"}) for key in ("content", "output")) if isinstance(msg, dict) else 0
+        return _estimate_message_tokens_without_images(msg) + videos * 4096, _count_image_tokens(msg, 1)
     replay = codex_reasoning_replay_tokens(msg)  # stamp lives in display_metadata, outside the memo key
     try:
         pins = MemoPins()
@@ -2454,6 +2455,8 @@ def _strip_media_payloads(parts: list) -> list:
     and the clip's duration (``media_input.audio_context_tokens``), never as text."""
     def strip(part: Any) -> Any:
         ptype = part.get("type") if isinstance(part, dict) else None
+        if ptype == "video_url":
+            return {"type": ptype, "video": "[stripped]"}
         return {"type": ptype, "image": "[stripped]"} if ptype in _IMAGE_PART_TYPES else {"type": ptype, "audio": "[stripped]"} if ptype in AUDIO_PART_TYPES else part
     return [strip(part) for part in parts]
 
