@@ -94,6 +94,8 @@ def _history_dict_text(content: dict, *, image_urls: bool) -> str:
         return (_history_part_image_url(content) if image_urls else "") or "[image]"
     if kind in _HISTORY_AUDIO_KINDS:
         return "[audio]"
+    if kind == 'video_url':
+        return '[video]'
     if kind:
         return f"[{kind}]"
     if "text" in content:
