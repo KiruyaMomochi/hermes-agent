@@ -1800,6 +1800,7 @@ class GatewayInboundMixin(
         # Reset only this session's per-call buffer; other sessions may be concurrently preparing.
         self._consume_pending_native_image_paths(session_key)
         consume_audio_paths(self, session_key)
+        self._session_state(session_key).persistent.native_video_paths = []
 
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
@@ -1812,6 +1813,12 @@ class GatewayInboundMixin(
             message_text = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
         if audio_paths:
             message_text = await self._enrich_inbound_voice(event, source, message_text, audio_paths)
+        if video_paths:
+            from agent.prompt_builder import VIDEO_ONLY_CAPTION
+            self._session_state(session_key).persistent.native_video_paths = list(video_paths)
+            message_text = (message_text.strip() or VIDEO_ONLY_CAPTION) + '\n\n' + '\n'.join(
+                f'[Video file at: {path}]' for path in video_paths)
+            video_paths = []  # executing model chooses inline bytes or a local-path note
         message_text = self._prepend_inbound_media_file_notes(
             message_text, audio_file_paths, video_paths, self._inbound_original_names(event))
         message_text = self._prepend_inbound_document_notes(event, message_text)

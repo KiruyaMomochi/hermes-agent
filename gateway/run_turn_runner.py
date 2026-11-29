@@ -1068,7 +1068,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 resume_reason, "", interactive=self._resume_note_interactive(), history=agent_history)
         return persist_override, ctx.persist_user_timestamp
 
-    def _native_image_run_message(self):
+    def _native_image_run_message(self, agent=None):
         """Consume native image/audio buffers into one user content list; hints survive persistence."""
         ctx = self._ctx
         from gateway.session_api_turn import api_execution
@@ -1089,7 +1089,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         audio_paths = consume_audio_paths(self._runner, ctx.session_key)
         if audio_paths:
             parts = append_audio_parts(parts, ctx.message, audio_paths)
-        return parts if audio_paths or any(p.get('type') == 'image_url' for p in parts) else ctx.message
+        state = self._runner._peek_session_state(ctx.session_key)
+        videos = state.persistent.native_video_paths if state is not None else []
+        if videos:
+            from agent.video_routing import build_video_parts, supports_native_video
+            state.persistent.native_video_paths = []
+            caption = parts[0]['text'] if parts and parts[0].get('type') == 'text' else ctx.message
+            video = build_video_parts(caption, videos, native=supports_native_video(
+                getattr(agent, 'provider', ''), getattr(agent, 'model', '')))
+            parts = [video[0], *(parts[1:] if parts else []), *video[1:]]
+        return parts if videos or audio_paths or any(p.get('type') == 'image_url' for p in parts) else ctx.message
 
     def _run_conversation_with_approval(self, agent, agent_history, observed_group_context,
                                         persist_user_message_override, persist_user_timestamp_override):
@@ -1104,7 +1113,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run_turn_runner_approval_transport import approval_transport
         register_gateway_notify(session_key, approval_transport(self))
         try:
-            run_message = self._native_image_run_message()
+            run_message = self._native_image_run_message(agent)
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
             kwargs = {"conversation_history": agent_history, "task_id": ctx.session_id}
             from gateway.session_api_turn import api_execution

@@ -1197,9 +1197,9 @@ DEFAULT_CONFIG = {
     },
 
     "voice": VOICE_DEFAULTS,
-    "audio": {
-        "replay_recent_audio": 3,  # retained native clips on DB-rebuilt turns; 0 = off
-    },
+    # Retained native clips on DB-rebuilt turns; audio 0 = off, video 0 = current turn only.
+    "audio": {"replay_recent_audio": 3},
+    "video": {"replay_user_turns": 5},
     # Native images (vision_analyze, browser screenshots, replayed user images) are re-sent on every later call.
     "vision": {
         # Byte budget for one embedded image (clamped 64 KiB..4 MiB). Raise it for dense phone

@@ -1565,6 +1565,8 @@ def build_api_messages(
     from agent.audio_replay import replay_for_agent as replay_audio_for_agent
     from agent.tool_audio import prepare_tool_audio_for_api
     replay_audio_for_agent(agent, api_messages)
+    from agent.video_replay import replay_for_agent as replay_video_for_agent
+    replay_video_for_agent(agent, api_messages)
     prepare_tool_audio_for_api(agent, api_messages)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and

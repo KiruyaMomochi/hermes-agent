@@ -42,7 +42,7 @@ def sanitize_context(text: str, *, memory_headers: tuple[str, ...] = ()) -> str:
     return text
 
 
-_NON_TEXT_PART_TYPES = {"image", "image_url", "input_image", "audio", "input_audio"}
+_NON_TEXT_PART_TYPES = {"image", "image_url", "input_image", "audio", "input_audio", "video_url"}
 _TEXT_KEYS = ("text", "content", "input_text", "output_text", "summary_text")
 
 
@@ -1252,9 +1252,10 @@ def _durable_content(content: Any) -> Any:
         return content
     txt = [
         str(p.get("text", "")) if p.get("type") == "text" else (
+            "[video]" if p.get("type") == "video_url" else
             "[audio]" if p.get("type") in {"audio", "input_audio"} else _image_marker(p))
         for p in content
-        if isinstance(p, dict) and (p.get("type") in {"text", "audio", "input_audio"} or p.get("type") in _IMAGE_PART_TYPES)
+        if isinstance(p, dict) and (p.get("type") in {"text", "audio", "input_audio", "video_url"} or p.get("type") in _IMAGE_PART_TYPES)
     ]
     return "\n".join(txt) if txt else None
 

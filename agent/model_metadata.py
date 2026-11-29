@@ -2439,11 +2439,11 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
 def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
     """Text tokens + images x ``image_cost``; the memo holds text and image COUNT so a recalibrated
     per-image price re-prices cached rows without invalidating them. Unknown-duration audio
-    reserves 4096 tokens per clip: a rough allowance, not a byte-based or billing estimate."""
+    and video reserve 4096 tokens per clip: a rough allowance, not a billing estimate."""
     def _compute() -> tuple[int, int]:
-        # Unknown-duration audio gets a separate clip allowance, never a base64 text charge.
-        audio = sum(_count_parts(msg.get(key), {"input_audio"}) for key in ("content", "output")) if isinstance(msg, dict) else 0
-        return _estimate_message_tokens_without_images(msg) + audio * 4096, _count_image_tokens(msg, 1)
+        # Unknown-duration audio/video gets a clip allowance, never a base64 text charge.
+        clips = sum(_count_parts(msg.get(key), {"input_audio", "video_url"}) for key in ("content", "output")) if isinstance(msg, dict) else 0
+        return _estimate_message_tokens_without_images(msg) + clips * 4096, _count_image_tokens(msg, 1)
     replay = codex_reasoning_replay_tokens(msg)  # stamp lives in display_metadata, outside the memo key
     try:
         pins = MemoPins()
@@ -2510,8 +2510,8 @@ def _wire_message_shadow(msg: dict[str, Any]) -> dict[str, Any]:
             continue
         elif k in ("content", "output") and isinstance(v, list):
             shadow[k] = [
-                {"type": part.get("type"), "audio" if part.get("type") == "input_audio" else "image": "[stripped]"}
-                if isinstance(part, dict) and part.get("type") in (*_IMAGE_PART_TYPES, "input_audio")
+                {"type": part.get("type"), {"input_audio": "audio", "video_url": "video"}.get(part["type"], "image"): "[stripped]"}
+                if isinstance(part, dict) and part.get("type") in (*_IMAGE_PART_TYPES, "input_audio", "video_url")
                 else part
                 for part in v
             ]

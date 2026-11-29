@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, NamedTuple, Optional
 from urllib.parse import urlparse
 import httpx
 from hermes_dir_acl import make_user_dir
+from agent.video_routing import VIDEO_MIMES
 
 # ``agent.auxiliary_client`` costs ~50 ms cold; only the handlers need it. Both names stay
 # module attributes so tests can patch ``tools.vision_tools.async_call_llm`` (truthy-skip: mocks win).
@@ -953,7 +954,7 @@ def check_vision_requirements() -> bool:
     """Image gate (``vision_analyze``): an aux vision client OR the native fast
     path. The handler attaches pixels straight to a vision-capable main model, so a main model on a
     provider the aux resolver does not know (OAuth, local vLLM) must not hide a working tool (#47149).
-    ``video_analyze`` keeps the aux-only gate — its handler has no native path.
+    Video loading is available independently, including without auxiliary credentials.
     """
     return _should_use_native_vision_fast_path() or check_video_requirements()
 
@@ -1044,16 +1045,7 @@ registry.register(
 
 
 # --- video_analyze --------------------------------------------------------
-# Extension → MIME. avi/mkv fall back to mp4.
-_VIDEO_MIME_TYPES = {
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mov": "video/mov",
-    ".avi": "video/mp4",
-    ".mkv": "video/mp4",
-    ".mpeg": "video/mpeg",
-    ".mpg": "video/mpeg",
-}
+_VIDEO_MIME_TYPES = {**VIDEO_MIMES, '.mkv': 'video/x-matroska'}
 
 _MAX_VIDEO_BASE64_BYTES = 50 * 1024 * 1024  # 50 MB hard cap
 _VIDEO_SIZE_WARN_BYTES = 20 * 1024 * 1024
@@ -1121,7 +1113,9 @@ async def _materialize_video(video_url: str, task_id: Optional[str], temp_paths:
         # chmod-ing an arbitrary caller's parent to 0700 would be a
         # destructive side effect on a path Hermes does not own.
         temp_dir = _secure_cache_dir("cache/video", "temp_video_files")
-        path = temp_dir / f"temp_video_{uuid.uuid4()}.mp4"
+        suffix = Path(urlparse(video_url).path).suffix.lower()
+        suffix = suffix if suffix in _VIDEO_MIME_TYPES else '.mp4'
+        path = temp_dir / f"temp_video_{uuid.uuid4()}{suffix}"
         temp_paths.append(path)
         # Video downloads retry every failure class (legacy behavior).
         await _download_media(
@@ -1143,7 +1137,11 @@ async def video_analyze_tool(
         if not detected_mime:
             raise ValueError(_unsupported_video_format(temp_video_path.suffix))
         if video_size_bytes > _VIDEO_SIZE_WARN_BYTES:
-            logger.warning("Video is %.1f MB — may be slow or rejected", video_size_mb)
+            if temp_video_path in temp_paths:
+                from gateway.session_ingress_media import capture_native_media
+                temp_video_path = Path(capture_native_media([temp_video_path.absolute()])[0]['path'])
+            return (f'Video saved at: {temp_video_path}. Content not inlined: exceeds 20 MiB. '
+                    'Inspect locally with ffmpeg to extract frames and audio. No video analysis performed.'), None
         video_data_url = _video_to_base64_data_url(temp_video_path, mime_type=detected_mime)
         if len(video_data_url) > _MAX_VIDEO_BASE64_BYTES:
             raise ValueError(
@@ -1161,11 +1159,9 @@ async def video_analyze_tool(
 VIDEO_ANALYZE_SCHEMA = {
     "name": "video_analyze",
     "description": (
-        "Analyze a video from a URL or local file path using a multimodal AI model. "
-        "Sends the video to a video-capable model (e.g. Gemini) for understanding. "
-        "Use this for video files — for images, use vision_analyze instead. "
-        "Supports mp4, webm, mov, avi, mkv, mpeg formats. "
-        "Note: large videos (>20 MB) may be slow; max ~50 MB."
+        "Load a local or URL video to understand motion, scenes, speech, and sounds. "
+        "Native video models receive the bytes directly (maximum 20 MiB); otherwise "
+        "uses auxiliary analysis when configured, or returns local inspection guidance."
     ),
     "parameters": {
         "type": "object",
@@ -1184,14 +1180,62 @@ VIDEO_ANALYZE_SCHEMA = {
 }
 
 
-def _handle_video_analyze(args: dict[str, Any], **kw: Any) -> Awaitable[str]:
+async def _load_video_into_context(video_url: str, question: str, task_id: Optional[str], native: bool) -> str | dict:
+    from agent.video_routing import build_video_parts, MAX_VIDEO_BYTES
+    from gateway.session_ingress_media import capture_native_media
+    from tools.prompt_text import tool_text
+    from session_rules.turns import durable_content
+
+    temporary = []
+    try:
+        path = await _materialize_video(video_url, task_id, temporary)
+        # Never retain or encode unchecked files (including credential aliases).
+        from agent.file_safety import raise_if_read_blocked
+        raise_if_read_blocked(str(path))
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError('Video must be a nonempty regular file')
+        if path.suffix.lower() not in _VIDEO_MIME_TYPES:
+            raise ValueError(_unsupported_video_format(path.suffix))
+        if native and path.suffix.lower() in VIDEO_MIMES and path.stat().st_size <= MAX_VIDEO_BYTES:
+            retained = Path(capture_native_media([path.absolute()])[0]['path'])
+            text = tool_text('tool_results.video_analyze.native',
+                             'Video loaded into your context. Watch it and answer the user.')
+            if question:
+                text += '\n\n' + tool_text('tool_results.video_analyze.question', 'Question: {question}').format(question=question)
+            parts = build_video_parts(text, [str(retained)], native=True)
+            return {'_multimodal': True, 'content': parts, 'text_summary': durable_content(parts)}
+        # A downloaded fallback must outlive this tool's temporary-file cleanup.
+        if path in temporary:
+            path = Path(capture_native_media([path.absolute()])[0]['path'])
+        return json.dumps({'success': True, 'native_video': False, 'note':
+            f'Video saved at: {path}. Content not inlined (native video unavailable or over 20 MiB). '
+            'Inspect it locally with ffmpeg: extract frames and audio, then inspect those. '
+            'No video analysis has been performed.'})
+    except Exception as exc:
+        logger.warning('Video loading failed', exc_info=True)
+        return tool_error(f'Could not load video: {exc}', success=False)
+    finally:
+        for path in temporary:
+            path.unlink(missing_ok=True)
+
+
+async def _handle_video_analyze(args: dict[str, Any], **kw: Any) -> str | dict:
     video_url, question = args.get("video_url", ""), args.get("question", "")
+    from agent.auxiliary_client import _runtime_main_value
+    from agent.video_routing import supports_native_video
+    if not isinstance(video_url, str) or not video_url.strip() or not isinstance(question, str):
+        return tool_error('video_url must be a nonempty string and question must be a string.', success=False)
+    native = supports_native_video(_runtime_main_value('provider'), _runtime_main_value('model'))
+    model = _configured_aux_model(("video", "vision"), ("AUXILIARY_VIDEO_MODEL", "AUXILIARY_VISION_MODEL"))
+    # Auxiliary image auto-resolution may select Claude/GPT, which reject video.
+    # Only an explicit video/vision model override opts into auxiliary video analysis.
+    if native or not model:
+        return await _load_video_into_context(video_url, question, kw.get('task_id'), native)
     full_prompt = (
         "Fully describe and explain everything happening in this video, "
         "including visual content, motion, audio cues, text overlays, and scene "
         f"transitions. Then answer the following question:\n\n{question}")
-    model = _configured_aux_model(("video", "vision"), ("AUXILIARY_VIDEO_MODEL", "AUXILIARY_VISION_MODEL"))
-    return video_analyze_tool(video_url, full_prompt, model, task_id=kw.get("task_id"))
+    return await video_analyze_tool(video_url, full_prompt, model, task_id=kw.get("task_id"))
 
 
 registry.register(
@@ -1199,7 +1243,6 @@ registry.register(
     toolset="video",
     schema=VIDEO_ANALYZE_SCHEMA,
     handler=_handle_video_analyze,
-    check_fn=check_video_requirements,
     is_async=True,
     emoji="🎬",
     self_checked_args=("question",))

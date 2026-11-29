@@ -210,9 +210,10 @@ def _coerce_content_to_text(content: Any) -> str:
 
 
 def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``inlineData`` part for an ``image_url`` item carrying a ``data:`` URL; None otherwise."""
-    url = (item.get("image_url") or {}).get("url") or ""
-    if item.get("type") != "image_url" or not isinstance(url, str) or not url.startswith("data:"):
+    """``inlineData`` for image/video ``data:`` URLs; never stateful upload handles."""
+    kind = item.get("type")
+    url = (item.get(kind) or {}).get("url") if kind in {"image_url", "video_url"} else None
+    if not isinstance(url, str) or not url.startswith("data:"):
         return None
     try:
         header, encoded = url.split(",", 1)
@@ -370,12 +371,12 @@ def _build_gemini_contents(
             continue
         if role in {"tool", "function"}:
             part = _translate_tool_result_to_gemini(msg, tool_name_by_call_id, include_tool_call_ids, is_gemini3=is_gemini3)
-            # Keep audio on the enclosing user turn: unlike image functionResponse.parts,
+            # Keep audio/video on the enclosing user turn: unlike image functionResponse.parts,
             # this shape also works on Gemini 2.x. The current function-calling audio
             # examples document Interactions, not this generateContent wire format.
-            audio_parts = [p for p in _extract_multimodal_parts(msg.get("content"))
-                           if p.get("inlineData", {}).get("mimeType", "").startswith("audio/")]
-            contents.append({"role": "user", "parts": [part, *audio_parts]})
+            media_parts = [p for p in _extract_multimodal_parts(msg.get("content"))
+                           if p.get("inlineData", {}).get("mimeType", "").startswith(("audio/", "video/"))]
+            contents.append({"role": "user", "parts": [part, *media_parts]})
             continue
         parts = _extract_multimodal_parts(msg.get("content"))
         tool_calls = msg.get("tool_calls") or []

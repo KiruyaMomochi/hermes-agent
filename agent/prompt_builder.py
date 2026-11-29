@@ -290,6 +290,8 @@ IMAGE_ONLY_CAPTION = "What do you see in this image?"
 # Audio-only turns use the same prompt_overrides.yaml constant mechanism.
 AUDIO_ONLY_CAPTION = "Listen to this audio."
 
+VIDEO_ONLY_CAPTION = "Watch this video."
+
 # Header/footer around the <available_skills> index. Module-level so prompt_overrides.yaml can replace them.
 # ``{basic_tools}`` is substituted at render time ("web_search or terminal", or "terminal" without web tools).
 SKILLS_INDEX_HEADER = (

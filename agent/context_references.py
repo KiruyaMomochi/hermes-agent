@@ -352,6 +352,13 @@ def _read_file_reference(
 ) -> tuple[Expansion | None, str]:
     """Raw file I/O for an @file ref: ``(early, text)`` where ``early`` is a refusal block
     (then ``text`` is empty) or ``None`` with the text to inline."""
+    from agent.video_routing import MAX_VIDEO_BYTES, VIDEO_MIMES
+    if path.suffix.lower() in VIDEO_MIMES:
+        if 0 < path.stat().st_size <= MAX_VIDEO_BYTES:
+            from gateway.session_ingress_media import capture_native_media
+            retained = capture_native_media([path.absolute()])[0]['path']
+            return (None, f'[Video attached at: {retained}]\n[video]'), ''
+        return (None, _binary_reference_block(ref, path)), ''
     if _is_binary_file(path):
         # A bare "not supported" warning was a dead end (the model gave up); the file IS
         # on disk where the agent's tools run, so hand it an actionable block instead.

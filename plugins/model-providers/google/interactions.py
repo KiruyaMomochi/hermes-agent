@@ -40,6 +40,7 @@ from .native_adapter import (
     _tool_call_extra_signature,
     _tool_call_id,
     _tool_call_ns,
+    _inline_data_part,
 )
 from .schema import prepare_gemini_tool_parameters
 
@@ -103,6 +104,11 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
             blocks.append({"type": "text", "text": text})
         elif isinstance(item, dict) and (image := _image_content(item)):
             blocks.append(image)
+        elif isinstance(item, dict) and item.get("type") == "video_url":
+            media = _inline_data_part(item)
+            if media and media['inlineData']['mimeType'].startswith('video/'):
+                data = media['inlineData']
+                blocks.append({'type': 'video', 'mime_type': data['mimeType'], 'data': data['data']})
     return blocks
 
 
@@ -123,7 +129,7 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
     except json.JSONDecodeError:
         parsed = None
-    images = [b for b in _content_blocks(raw) if b["type"] == "image"] if isinstance(raw, list) else []
+    images = [b for b in _content_blocks(raw) if b["type"] in {"image", "video"}] if isinstance(raw, list) else []
     if images:
         result: Any = [*([{"type": "text", "text": text}] if text else []), *images]
     elif isinstance(parsed, dict) and not _looks_like_json_schema(parsed):
