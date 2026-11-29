@@ -123,7 +123,7 @@ def native_media_run_content(turn, message: Any, image_paths: list[str], media: 
         if parts and parts[0].get("type") == "text":
             parts = [{"type": "text", "text": f"{note}\n\n{parts[0]['text']}"}, *parts[1:]]
         message = f"{note}\n\n{message}"
-    if any(isinstance(p, dict) and p.get("type") in ("image_url", "input_audio") for p in parts):
+    if any(isinstance(p, dict) and p.get("type") in ("image_url", "input_audio", "video_url") for p in parts):
         return parts
     return message
 

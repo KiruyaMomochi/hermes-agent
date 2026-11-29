@@ -1787,11 +1787,11 @@ class GatewayInboundMixin(
         )
 
     async def _expand_inbound_context_references(
-        self, source: SessionSource, session_key: str, message_text: str
+        self, source: SessionSource, session_key: str, message_text: str, *, videos=None
     ) -> Optional[str]:
         """Expand ``@`` context references; returns None when the injection was refused (user notified)."""
         from gateway.session_context_refs import inbound_references
-        expanded, refusal = await inbound_references(self, source, session_key, message_text)
+        expanded, refusal = await inbound_references(self, source, session_key, message_text, videos=videos)
         if refusal is None:
             return expanded
         from gateway.bot_peer_notices import automatic_notices_allowed
@@ -1818,11 +1818,14 @@ class GatewayInboundMixin(
         self._consume_pending_native_image_paths(session_key), consume_native_media(self, session_key)
         from gateway.session_context_refs import authored_reference_context
         # First, on the sender's own text: nothing added below (history, notes, quotes) is read for references.
-        if (rendered := await authored_reference_context(self, event, source, session_key, message_text)) is None:
+        referenced_videos = []
+        if (rendered := await authored_reference_context(self, event, source, session_key, message_text,
+                                                         videos=referenced_videos)) is None:
             return None
         message_text, attached = rendered
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
+        video_paths.extend(referenced_videos)
         if await asyncio.to_thread(native_audio_event, self, event, session_key):
             # Voice notes share the audio-file admission and one-shot media buffer.
             from gateway.run_inbound_audio import event_audio_paths

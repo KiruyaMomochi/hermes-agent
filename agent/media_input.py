@@ -167,8 +167,12 @@ def is_gemini_media_route(provider: str, model: str, base_url: str = "") -> bool
 
 
 def gemini_native_kinds(provider: str, model: str, base_url: str = "") -> tuple[str, ...]:
-    """Kinds this route takes as original Gemini containers."""
-    return ("audio",) if is_gemini_media_route(provider, model, base_url) else ()
+    """Kinds this route takes as original Gemini containers. Video follows ``supports_native_video``,
+    the rule video replay applies, so a live clip is never one replay strips before send."""
+    from agent.video_routing import supports_native_video
+
+    audio = ("audio",) if is_gemini_media_route(provider, model, base_url) else ()
+    return audio + (("video",) if supports_native_video(provider, model, base_url) else ())
 
 
 def decide_media_input_mode(
@@ -373,6 +377,17 @@ def _gemini_container_first(
     return prepare
 
 
+def prepare_gemini_video(path: str | Path) -> PreparedMedia:
+    """Gemini receives the original bounded video, not sampled frames or extracted audio."""
+    from agent.video_routing import read_video_bytes, video_part
+
+    try:
+        part = video_part(read_video_bytes(Path(path)), Path(path))
+    except (ValueError, OSError) as exc:
+        raise MediaUnavailable(str(exc)) from exc
+    return PreparedMedia("video", str(path), [part], f"[Video attached at: {path}]")
+
+
 def prepare_audio(path: str | Path) -> PreparedMedia:
     """One ``input_audio`` part for an audio file. WAV/MP3 under the size cap pass through untouched;
     anything else is converted to MP3. Raises :class:`MediaUnavailable` past 20 minutes, when the length
@@ -508,6 +523,8 @@ def build_native_media_parts(
     video_prep: Callable[[str], PreparedMedia] = video_frames
     if "audio" in gemini_native:
         audio_prep = _gemini_container_first(prepare_gemini_audio, audio_prep)
+    if "video" in gemini_native:
+        video_prep = _gemini_container_first(prepare_gemini_video, video_prep)
     prepared: list[PreparedMedia] = []
     skipped: list[tuple[str, str]] = []
     jobs = [(a, audio_prep) for a in audio_paths] + [(v, video_prep) for v in video_paths]
@@ -527,8 +544,10 @@ def build_native_media_parts(
         head = {"type": "text", "text": f"{parts[0]['text']}{sep}{hints}"}
     else:
         from agent.prompt_builder import AUDIO_ONLY_CAPTION
+        from agent.prompt_builder import VIDEO_ONLY_CAPTION
         # Caption-less audio takes the overridable AUDIO_ONLY_CAPTION on every route.
-        caption = AUDIO_ONLY_CAPTION if all(m.kind == "audio" for m in prepared) else _DEFAULT_MEDIA_CAPTION
+        caption = (AUDIO_ONLY_CAPTION if all(m.kind == "audio" for m in prepared)
+                   else VIDEO_ONLY_CAPTION if "video" in gemini_native else _DEFAULT_MEDIA_CAPTION)
         head, rest = {"type": "text", "text": f"{caption}\n\n{hints}"}, []
     return [head, *rest, *(part for m in prepared for part in m.parts)], skipped
 

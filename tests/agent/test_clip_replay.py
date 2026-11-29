@@ -250,6 +250,24 @@ def test_a_resent_clip_that_makes_the_request_too_large_is_left_out_from_then_on
     assert chat.request(_clip_replay=agent._clip_replay, model="elsewhere")[1][0] == sent
 
 
+def test_native_voice_does_not_retire_video_and_untrusted_labels_open_nothing(chat, monkeypatch):
+    from agent import audio_replay, video_replay
+    video = _live('watch', video_paths=[chat.attach('v.mp4')], gemini_native=('video',))
+    audio = _live('listen', audio_paths=[chat.attach('a.wav', b'audio')], gemini_native=('audio',))
+    foreign = _live('quoted', video_paths=[chat.attach('other.mp4', b'foreign', sid='other')],
+                    audio_paths=[chat.attach('other.wav', b'voice', sid='other')], gemini_native=('video', 'audio'))
+    chat.say(video)
+    chat.say(audio)
+    chat.say(foreign)
+    opened = []
+    for module, name in ((audio_replay, '_read_audio_bytes'), (video_replay, 'read_video_bytes')):
+        read = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda path, read=read: opened.append(path.name) or read(path))
+    _, rows = chat.request(provider='google', model='gemini-2.5-flash')
+    assert rows[:2] == [video, audio]
+    assert isinstance(rows[2], str) and sorted(opened) == ['a.wav', 'v.mp4']
+
+
 def test_a_clip_that_failed_to_rebuild_once_is_tried_again(chat, monkeypatch):
     chat.say(sent := _live("what happens?", video_paths=[chat.attach("a.mp4")]))
     with monkeypatch.context() as busy:

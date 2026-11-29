@@ -185,6 +185,54 @@ def _managed(tmp_path, monkeypatch, text):
 
 
 @pytest.mark.asyncio
+async def test_managed_video_ref_survives_bootstrap_and_source_removal(tmp_path, monkeypatch):
+    from gateway.session_managed_worker import ManagedExecutionUnknown
+    from gateway.session_ingress_media import restore_attachments
+    from tests.agent.test_video_replay import _agent
+    path = tmp_path / 'clip.mp4'
+    path.write_bytes(b'video')
+    run, _, sent, _ = _managed(tmp_path, monkeypatch, 'watch @file:clip.mp4')
+    with pytest.raises(ManagedExecutionUnknown):
+        await run
+    path.unlink()
+    [frame] = sent
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    assert restore_attachments(frame)['media_types'] == ['video/mp4']
+    from agent.managed_worker import _managed_content
+    assert 'data:video/mp4;base64,dmlkZW8=' in str(_managed_content(frame, _agent(), {}))
+
+
+@pytest.mark.asyncio
+async def test_side_turn_collects_video_refs_alongside_explicit_files(project, monkeypatch):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from gateway import session_tui_side as side
+    monkeypatch.setattr('gateway.session_authorities.owner_scope', lambda *a, **kw: nullcontext())
+    authority = SimpleNamespace(runner=_runner(monkeypatch, 128_000))
+    live = SimpleNamespace(source=_event('').source, route='side')
+    (project / 'clip.mp4').write_bytes(b'video')
+    files = ['photo.png']
+    await side._side_text(authority, live, 'watch @file:clip.mp4', videos=files)
+    assert files[0] == 'photo.png' and Path(files[1]).read_bytes() == b'video'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('native', [False, True])
+async def test_command_video_ref_reaches_fork_or_path_notes(project, monkeypatch, native):
+    from pathlib import Path
+    (project / 'clip.mp4').write_bytes(b'video')
+    event = _event('watch @file:clip.mp4')
+    text, files, carried, refusal = await _runner(monkeypatch, 128_000)._command_agent_text(
+        event, 'key', event.text, native_images=False, native_media=native)
+    assert carried and refusal is None
+    if native:
+        [(path, mime)] = files
+        assert mime == 'video/mp4' and Path(path).read_bytes() == b'video'
+    else:
+        assert not files and 'native-inputs' in text
+
+
+@pytest.mark.asyncio
 async def test_a_managed_worker_runs_the_expanded_text(tmp_path, monkeypatch):
     from gateway.session_managed_worker import ManagedExecutionUnknown
     (tmp_path / 'notes.txt').write_text('PROJECT-NOTES', encoding='utf-8')

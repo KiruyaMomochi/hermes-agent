@@ -84,7 +84,7 @@ def _automation_kind(row):
     return kind if kind in MACHINERY_DISPLAY_KINDS else INTERNAL_NOTIFICATION_DISPLAY_KIND
 
 
-def _bootstrap(authority, ref, row, policy, scope, text=None):
+def _bootstrap(authority, ref, row, policy, scope, text=None, videos=()):
     from gateway.session_ingress import row_turn_author
     from gateway.session_policy import profile_read_scope, route_launch_key
     from gateway.session_policy_credentials import recover_config_secrets
@@ -128,10 +128,20 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     hydrated = replace(policy, model=model, toolsets=policy.current_toolsets(config), config_json=json.dumps(config),
                        request_json=json.dumps(request), terminal_json=json.dumps(terminal),
                        credential_ref=None, config_secret_ref=None)
+    attachments = row['payload'].get('attachments_v1') or {}
+    if videos:
+        from agent.video_routing import VIDEO_MIMES
+        # These snapshots were already captured during expansion. The worker verifies each digest.
+        media = list(attachments.get('media', ()))
+        types = list(attachments.get('media_types', ()))
+        for path in map(Path, videos):
+            media.append({'path': str(path), 'sha256': path.parent.name, 'size': path.stat().st_size})
+            types.append(VIDEO_MIMES[path.suffix.lower()])
+        attachments = {**attachments, 'media': media, 'media_types': types}
     return {'version': 1, 'home': authority.profile_id, 'scope': scope,
             'policy': asdict(hydrated), 'api_key': route_launch_key(authority, policy, config),
             'text': row['payload']['text'] if text is None else text, 'route': live.route,
-            **({'attachments_v1': row['payload']['attachments_v1']} if 'attachments_v1' in row['payload'] else {}),
+            **({'attachments_v1': attachments} if attachments else {}),
             'user_id': live.source.user_id, 'chat_id': live.source.chat_id,
             'turn_author': row_turn_author(policy, row),
             'safe_mode': policy.safe_mode, 'ignore_user_config': policy.ignore_user_config}
@@ -982,7 +992,8 @@ async def execute_managed(authority, ref, row, policy):
     from gateway.session_context_refs import managed_turn_text, refused_turn_result
     _mark_spawning(authority, ref, row)
     try:
-        text, refusal = await managed_turn_text(authority, row, policy)
+        videos = []
+        text, refusal = await managed_turn_text(authority, row, policy, videos=videos)
     except BaseException:
         authority._managed_spawning.pop(ref.session_id, None)
         raise
@@ -1018,7 +1029,7 @@ async def execute_managed(authority, ref, row, policy):
                     worker_subject=owner_worker_subject(), detach_socket=detach))
         worker.worker = (scope['pid'], scope['birth'])
         # The child reads nothing else until the exact reservation has committed.
-        frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
+        frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text, videos)
         if detach is not None:
             frame['detach_v1'] = {'socket': detach}
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)

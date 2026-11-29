@@ -200,7 +200,7 @@ async def test_threaded_context_refusal_replaces_the_threads_card(tmp_path, monk
     adapter = _adapter(tmp_path)
     (t1, _), patched = await _two_thread_turns(adapter)
 
-    async def refuse(runner, source, session_key, text):
+    async def refuse(runner, source, session_key, text, *, videos=None):
         return None, "refused"
 
     monkeypatch.setattr(refs, "inbound_references", refuse)

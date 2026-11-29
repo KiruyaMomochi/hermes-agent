@@ -142,13 +142,19 @@ class GatewayGoalCommandsMixin:
         from gateway.config import Platform
         if "@" in args and getattr(event.source, "platform", None) == Platform.LOCAL:
             from gateway.session_context_refs import inbound_references
-            text, refusal = await inbound_references(self, event.source, quick_key, args)
+            videos = []
+            text, refusal = await inbound_references(self, event.source, quick_key, args, videos=videos)
             if refusal is not None:
                 return args, [], False, refusal
+            if videos:
+                from agent.video_routing import VIDEO_MIMES
+                from pathlib import Path
+                destination = images if native_media else noted
+                destination.extend((path, VIDEO_MIMES[Path(path).suffix.lower()]) for path in videos)
         if noted:
             from gateway.session_busy_controls import steer_media_text
             text = steer_media_text(text, [url for url, _m in noted], [mime for _u, mime in noted])
-        return text, images, bool(media) or text != args, None
+        return text, images, bool(images or noted) or text != args, None
 
     @staticmethod
     def _mark_attachments_used(carried: bool) -> None:

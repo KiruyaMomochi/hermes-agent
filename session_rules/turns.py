@@ -1582,6 +1582,7 @@ def _image_marker(part: dict) -> str:
 
 
 _DURABLE_PART_TEXT: dict[str, Callable[[dict], str]] = {
+    "video_url": lambda _part: "[video]",
     "text": lambda part: str(part.get("text", "")),
     **dict.fromkeys(_IMAGE_PART_TYPES, _image_marker),
     **dict.fromkeys(("audio", "input_audio"), lambda _part: "[audio omitted: not kept in saved history]"),

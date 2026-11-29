@@ -170,10 +170,11 @@ class ContextReferenceResult:
     injected_tokens: int = 0
     expanded: bool = False
     blocked: bool = False
+    video_paths: list[str] = field(default_factory=list)
 
 
 UrlFetcher = Callable[[str], str | Awaitable[str]] | None
-Expansion = tuple[str | None, str | None]  # (warning, block) — exactly one side is set
+Expansion = tuple[str | None, str | Path | None]  # Path is a retained live video, never parsed from text
 
 
 def format_reference_value(value: str) -> str:
@@ -339,7 +340,8 @@ async def preprocess_context_references_async(
         f"{_chip_label(ref)}: not expanded (maximum {_MAX_EXPANDED_REFERENCES} @-references per message)"
         for ref in refs[_MAX_EXPANDED_REFERENCES:]
     )
-    blocks = [block for _, block in expanded if block]
+    blocks = [block for _, block in expanded if isinstance(block, str) and block]
+    videos = [str(block) for _, block in expanded if isinstance(block, Path)]
     injected_tokens = sum(estimate_tokens_rough(block) for block in blocks)
     result = ContextReferenceResult(
         message=message, original_message=message, references=refs, warnings=warnings, injected_tokens=injected_tokens
@@ -361,7 +363,8 @@ async def preprocess_context_references_async(
     if blocks:
         final = f"{final}\n\n--- Attached Context ---\n\n" + "\n\n".join(blocks)
     result.message = final.strip()
-    result.expanded = bool(blocks or warnings)
+    result.video_paths = videos
+    result.expanded = bool(blocks or warnings or videos)
     return result
 
 
@@ -437,6 +440,13 @@ def _read_file_reference(
 ) -> tuple[Expansion | None, str]:
     """Raw file I/O for an @file ref: ``(early, text)`` where ``early`` is a refusal block
     (then ``text`` is empty) or ``None`` with the text to inline."""
+    from agent.video_routing import MAX_VIDEO_BYTES, VIDEO_MIMES
+    if path.suffix.lower() in VIDEO_MIMES:
+        if 0 < path.stat().st_size <= MAX_VIDEO_BYTES:
+            from gateway.session_ingress_media import capture_native_media
+            retained = capture_native_media([path.absolute()])[0]['path']
+            return (None, Path(retained)), ''
+        return (None, _binary_reference_block(ref, path)), ''
     if _is_binary_file(path):
         # A bare "not supported" warning was a dead end (the model gave up); the file IS
         # on disk where the agent's tools run, so hand it an actionable block instead.

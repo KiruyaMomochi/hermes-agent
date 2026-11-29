@@ -16,7 +16,7 @@ from gateway.config import Platform
 logger = logging.getLogger(__name__)
 
 
-async def expand_references(text, *, cwd, context_length, plugins=True, own_home=None):
+async def expand_references(text, *, cwd, context_length, plugins=True, own_home=None, videos=None):
     """``(text, refusal)``: the expanded text, or the refusal when the injection was refused. A failed
     expansion leaves the text as typed. ``own_home`` refuses other profiles' files."""
     from agent.i18n import t
@@ -30,6 +30,8 @@ async def expand_references(text, *, cwd, context_length, plugins=True, own_home
         return text, None
     if result.blocked:
         return text, "\n".join(result.warnings) or t("gateway.notify.context_injection_refused")
+    if videos is not None:
+        videos.extend(result.video_paths)
     return (result.message if result.expanded else text), None
 
 
@@ -46,7 +48,7 @@ def _inbound_cwd(runner, source):
     return terminal_env("TERMINAL_CWD", os.path.expanduser("~"))
 
 
-async def inbound_references(runner, source, session_key, text):
+async def inbound_references(runner, source, session_key, text, *, videos=None):
     """``expand_references`` for an inbound turn: a local session's policy cwd, else the terminal cwd.
     A turn confined to its own profile (the ``session_search`` rule) cannot attach another profile's
     files (#157590). A local session's policy is not bound yet here, so its frozen one is judged."""
@@ -60,10 +62,10 @@ async def inbound_references(runner, source, session_key, text):
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
         return text, None
-    return await expand_references(text, cwd=cwd, context_length=context_length, own_home=own_home)
+    return await expand_references(text, cwd=cwd, context_length=context_length, own_home=own_home, videos=videos)
 
 
-async def authored_reference_context(runner, event, source, session_key, message_text):
+async def authored_reference_context(runner, event, source, session_key, message_text, *, videos):
     """Return rendered sender text and its attached context separately, or None on refusal.
     Never expand generated notes, transcripts or quoted messages."""
     from gateway.session_cli_turn import cli_turn, rebind_api_text
@@ -73,11 +75,11 @@ async def authored_reference_context(runner, event, source, session_key, message
     if "@" not in target:
         return message_text, ""
     if source.platform == Platform.LOCAL:
-        expanded, refusal = await inbound_references(runner, source, session_key, target)
+        expanded, refusal = await inbound_references(runner, source, session_key, target, videos=videos)
         if refusal is not None:
             event._gateway_turn_refusal = refusal
             return None
-    elif (expanded := await runner._expand_inbound_context_references(source, session_key, target)) is None:
+    elif (expanded := await runner._expand_inbound_context_references(source, session_key, target, videos=videos)) is None:
         return None
     if api_text is not None:
         rebind_api_text(event.message_id, expanded)
@@ -92,7 +94,7 @@ async def authored_reference_context(runner, event, source, session_key, message
     return message_text, expanded.removeprefix(rendered.lstrip())
 
 
-async def managed_turn_text(authority, row, policy):
+async def managed_turn_text(authority, row, policy, *, videos=None):
     """``(text, refusal)`` for a managed worker's admitted text, expanded against the session's
     workspace. Built-in kinds only for a bypass session, which loads no plugins; the context length
     is the frozen policy's, never the profile file a bypass session must not read. ``None`` text means
@@ -102,7 +104,6 @@ async def managed_turn_text(authority, row, policy):
         return None, None
     try:
         from agent.model_metadata import get_model_context_length_async
-        own_home = _managed_own_home(authority, policy)
         model_config = policy.config(authority).get('model') or {}
         pinned = model_config.get('context_length') if isinstance(model_config, dict) else None
         with suppress(TypeError, ValueError):
@@ -113,19 +114,14 @@ async def managed_turn_text(authority, row, policy):
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
         return text, None
-    return await expand_references(text, cwd=policy.cwd, context_length=context_length,
-                                   plugins=not policy.ignore_user_config, own_home=own_home)
-
-
-def _managed_own_home(authority, policy):
-    """The owning profile's home when its managed turn is confined (#157590), else None. Judged with
-    the owner's scope bound (its home only: no secrets, no terminal policy): nothing binds it this
-    early, and the launch home would read as the default profile."""
+    # Bind through expansion: video capture writes to the owner's retained-media store.
     from agent.runtime_scope import bind_state, scope_for_profile
     from tools.session_search_tool import _cross_profile_reads_confined
     owner = Path(str(authority.profile_id))
     with bind_state(scope_for_profile(owner), secrets={}, terminal=False):
-        return owner if _cross_profile_reads_confined(policy) else None
+        own_home = owner if _cross_profile_reads_confined(policy) else None
+        return await expand_references(text, cwd=policy.cwd, context_length=context_length, videos=videos,
+                                       plugins=not policy.ignore_user_config, own_home=own_home)
 
 
 def refused_turn_result(row, refusal):

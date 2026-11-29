@@ -54,15 +54,15 @@ def _admit(connection, ref, params, prefix, required='text', optional=(), attach
     return live, policy, text, f'{prefix}_{uuid.uuid4().hex[:6]}'
 
 
-async def _side_text(authority, live, text):
+async def _side_text(authority, live, text, *, videos):
     """A side question has no file tools. Expand the composer's file references under the same
     workspace and profile restrictions as a main turn, keeping the unexpanded question for display."""
-    if not text.startswith('@file:') and '\n@file:' not in text:
+    if '@file:' not in text:
         return text
     from gateway.session_authorities import owner_scope
     from gateway.session_context_refs import inbound_references
     with owner_scope(authority, hydrate_secrets=True):
-        expanded, refusal = await inbound_references(authority.runner, live.source, live.route, text)
+        expanded, refusal = await inbound_references(authority.runner, live.source, live.route, text, videos=videos)
     if refusal is not None:
         raise AuthorityRefusal('invalid_params', field='text', detail=refusal)
     return expanded
@@ -207,8 +207,8 @@ async def background(connection, ref, params):
     """``/bg <prompt>``: a fresh agent on the session's route runs the prompt to completion."""
     live, policy, text, task_id = _admit(connection, ref, params, 'bg', attachments=True)
     authority = connection.authority
-    text = await _side_text(authority, live, text)
     files = await _side_files(authority, params)
+    text = await _side_text(authority, live, text, videos=files)
     holder = [None]
 
     def body():
@@ -232,8 +232,8 @@ async def btw(connection, ref, params):
     (``agent/side_question.py``); the live history, FIFO and prompt cache stay untouched."""
     _live, policy, text, task_id = _admit(connection, ref, params, 'btw', attachments=True)
     authority = connection.authority
-    question = await _side_text(authority, _live, text)
     files = await _side_files(authority, params)
+    question = await _side_text(authority, _live, text, videos=files)
     # The resident agent's conversation (a cache-parity fork replays it); a session with no
     # resident agent (never ran a turn here, or evicted) answers from its stored transcript.
     agent = authority.agent(ref)

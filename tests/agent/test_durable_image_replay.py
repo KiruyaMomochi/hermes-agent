@@ -37,6 +37,25 @@ def _replay(db):
     return stored, history
 
 
+def test_mixed_sidecar_preserves_order_without_audio_or_video_bytes(tmp_path):
+    db = _open(tmp_path)
+    try:
+        audio = {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}}
+        video = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,Y2xpcA=="}}
+        _persist(db, {"role": "user", "content": [audio, _image(), video]})
+        assert conversation(db, "images")[0]["content"] == [
+            {"type": "text", "text": "[audio omitted: not kept in saved history]"},
+            _image(), {"type": "text", "text": "[video]"},
+        ]
+        row_id = conversation(db, "images", ConversationRequest(include_row_ids=True))[0]["_row_id"]
+        assert db.messages.set_user_message_content("images", row_id, [audio, video])
+        assert conversation(db, "images")[0]["content"] == "[audio omitted: not kept in saved history]\n[video]"
+        raw = raw_holder(db)._read_one("SELECT content, image_refs FROM messages WHERE id = ?", (row_id,))
+        assert raw[1] is None and 'c291bmQ=' not in raw[0] and 'Y2xpcA==' not in raw[0]
+    finally:
+        db.close()
+
+
 def test_first_turn_user_image_and_resumed_turn(tmp_path):
     db = _open(tmp_path)
     try:

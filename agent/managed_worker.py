@@ -509,6 +509,37 @@ def _adopt_worker(rpc, scope, channel):
     return adopted
 
 
+def _managed_content(frame, agent, cfg):
+    """Use the worker's frozen policy, including when user config is disabled."""
+    from gateway.session_ingress_media import restore_attachments
+    from agent.media_input import build_native_media_parts, decide_media_input_mode, gemini_native_kinds, split_media_paths
+
+    images, audio, videos = split_media_paths(restore_attachments(frame)['media_urls'])
+    text = frame['text']
+    provider, model = agent.provider, agent.model
+    base = getattr(agent, 'base_url', '') or ''
+
+    def native(kind):
+        return decide_media_input_mode(kind, provider, model, cfg, base_url=base,
+                                       requested_provider=getattr(agent, 'requested_provider', '') or '',
+                                       api_mode=getattr(agent, 'api_mode', '') or '') == 'native'
+
+    takes_audio = native('audio')
+    if audio and not takes_audio:
+        text += ''.join(f'\n[The user attached an audio file at: {path}]' for path in audio)
+        audio = []
+    if videos and not native('video'):
+        text += ''.join(f'\n[The user attached a video at: {path}]' for path in videos)
+        videos = []
+    if not (images or audio or videos):
+        return text
+    content, skipped = build_native_media_parts(text, images, audio_paths=audio, video_paths=videos,
+                                               video_audio=takes_audio, gemini_native=gemini_native_kinds(provider, model, base))
+    if skipped:
+        raise ValueError('managed_attachment_unavailable')
+    return content
+
+
 def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -603,13 +634,7 @@ def execute(frame, channel, controls_in=None):
             history = store.get_messages_as_conversation(scope['session_id'], repair_alternation=True)
             from gateway.session_kanban import run_worker_turns
             if 'attachments_v1' in frame:
-                from gateway.session_ingress_media import restore_attachments
-                from agent.image_routing import build_native_content_parts
-                media = restore_attachments(frame)
-                content, skipped = build_native_content_parts(frame['text'], media['media_urls'])
-                if skipped:
-                    raise ValueError('managed_attachment_unavailable')
-                frame = {**frame, 'text': content}
+                frame = {**frame, 'text': _managed_content(frame, agent, policy.config())}
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
             # Most failed results name no provider or model; the owner's error card needs the agent's.
