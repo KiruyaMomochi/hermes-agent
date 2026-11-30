@@ -102,8 +102,10 @@ class _EmbeddedCuaDaemon:
     (bounding an approval-bypassed run). Mandatory for ``bounded``, optional everywhere else."""
 
     _START_TIMEOUT_SECONDS = 15.0
+    target: Optional[str] = None
 
-    def __init__(self, driver_cmd: str, permission_mode: str, capability_manifest: Optional[str] = None) -> None:
+    def __init__(self, driver_cmd: str, permission_mode: str, capability_manifest: Optional[str] = None, *,
+                 target: Optional[str] = None) -> None:
         if permission_mode not in {"unrestricted", "bounded"}:
             raise ValueError("embedded permission override supports unrestricted or bounded only")
         manifest = str(capability_manifest or "").strip()
@@ -121,6 +123,7 @@ class _EmbeddedCuaDaemon:
                            "bounded mode — it will NOT bound this %s session. Migrate the manifest to version 3 to keep a "
                            "ceiling on approval-bypassed runs.", permission_mode)
         self.permission_mode, self._driver_cmd, self._command = permission_mode, driver_cmd, driver_cmd
+        self.target = _cb()._normalize_cua_target(target)
         self._mcp_args: list[str] = list(_driver._CUA_DRIVER_ARGS)
         self._process: Any = None
         self._owns_runtime = self._running = False
@@ -130,7 +133,7 @@ class _EmbeddedCuaDaemon:
                             else os.path.join(tempfile.gettempdir(), f"hc-{token}.sock"))
 
     def child_env(self) -> dict[str, str]:
-        env = {**_cb().cua_driver_child_env(), "CUA_DRIVER_PERMISSION_MODE": self.permission_mode}
+        env = {**_cb().cua_driver_child_env(target=self.target), "CUA_DRIVER_PERMISSION_MODE": self.permission_mode}
         if self.permission_mode == "unrestricted":
             env["CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"] = "1"
         return env
@@ -155,7 +158,7 @@ class _EmbeddedCuaDaemon:
         # The private daemon owns the cursor overlay, so the overlay policy must apply to this long-lived serve
         # process, not only its MCP proxy. Appended BEFORE the macOS app-launch wrapping so the flag travels inside
         # `open ... --args` with the rest of the serve args.
-        return _driver._mcp_args_with_overlay_flag(serve_args, driver_cmd=self._command)
+        return _driver._mcp_args_with_overlay_flag(serve_args, driver_cmd=self._command, target=self.target)
 
     def start(self) -> None:
         if self._running:
@@ -165,7 +168,8 @@ class _EmbeddedCuaDaemon:
         driver_cmd = self._driver_cmd or _driver.resolve_cua_driver_cmd()
         if not driver_cmd:
             raise RuntimeError(_driver.cua_driver_install_hint())
-        self._command, self._mcp_args = _driver._resolve_mcp_invocation(driver_cmd)
+        self._command, self._mcp_args = _driver._resolve_mcp_invocation(
+            driver_cmd, **({"target": self.target} if self.target else {}))
         env = self._sanitized_env()
         command = _embedded_daemon_spawn_command(self._command, self._serve_args(), platform=sys.platform)
         popen_kwargs: dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
