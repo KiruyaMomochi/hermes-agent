@@ -51,6 +51,13 @@ _PROPERTIES: dict[str, Any] = {
         ),
         "default": "som",
     },
+    "target": {
+        "type": "string",
+        "description": (
+            "Optional target desktop identifier forwarded as CUA_TARGET to the cua-driver command. "
+            "Omitted = default desktop."
+        ),
+    },
     "app": {
         "type": "string",
         "description": (

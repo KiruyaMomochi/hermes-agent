@@ -7,8 +7,10 @@ from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseB
 
 def reset_backend() -> None:
     """Stop every cached backend and forget per-session capture state."""
+    from tools.computer_use.cua_backend_driver import _cua_driver_supports_no_overlay
     tool._shutdown_backend_atexit()
     tool._reset_screenshot_dedup()
+    _cua_driver_supports_no_overlay.cache_clear()
 
 
 def noop_stub(name: str, *params: str, result: Any = None) -> Any:

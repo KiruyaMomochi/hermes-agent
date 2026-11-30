@@ -62,11 +62,11 @@ def _is_cua_driver_self_window(w: dict[str, Any]) -> bool:
 
 
 def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool,
-                           exact_target: bool = False) -> dict[str, Any]:
+                           exact_target: bool = False, remote_target: bool = False) -> dict[str, Any]:
     """Best window from z-sorted (frontmost-first) list_windows output. Unqualified default captures on
     Linux (no app filter, no exact target) skip desktop/shell helper windows first — targetable but capture
     as empty — and when every remaining candidate shares one ``z_index`` (the common X11 case)
-    ``_NET_ACTIVE_WINDOW`` beats list order. Exact-target captures never pay for the ``xprop`` probe.
+    ``_NET_ACTIVE_WINDOW`` beats list order on local displays. Exact-target captures never pay for ``xprop``.
 
     Callers pass windows already sorted by ``z_index`` descending (higher = frontmost). When ordering is
     informative, keep that frontmost contract. See #58026.
@@ -82,7 +82,7 @@ def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool
             pool = external
     if not exact_target and not app_requested and sys.platform == "linux":
         pool = [w for w in pool if _is_real_app_window(w)] or pool
-        if pool and _z_index_uninformative(pool):
+        if not remote_target and pool and _z_index_uninformative(pool):
             active_id = _linux_x11_active_window_id()
             if active_id is not None and (hit := [w for w in pool if w.get("window_id") == active_id]):
                 return hit[0]
@@ -230,7 +230,9 @@ class _CaptureMixin:
         if not windows:
             # Diagnose instead of a bare 0x0: the dominant real-world cause on Linux is a locked desktop session.
             from tools.computer_use import cua_backend as _cb
-            return self._failed_capture(mode, _cb._empty_discovery_reason())
+            target = getattr(self, "target", None)
+            reason = _cb._empty_discovery_reason(target=target) if target else _cb._empty_discovery_reason()
+            return self._failed_capture(mode, reason)
         if not app:
             return windows
         if app.strip().lower() in _DESKTOP_SHELL_SENTINELS:
@@ -325,7 +327,10 @@ class _CaptureMixin:
         windows = self._resolve_capture_windows(mode, app, pid, window_id)
         if isinstance(windows, CaptureResult):
             return windows
-        self._set_active_target(target := _select_capture_target(windows, app_requested=bool(app), exact_target=exact_target))
+        from tools.computer_use import cua_backend as _cb
+        remote_target = _cb._is_remote_cua_target(getattr(self, "target", None))
+        self._set_active_target(target := _select_capture_target(
+            windows, app_requested=bool(app), exact_target=exact_target, remote_target=remote_target))
         app_name = target["app_name"]
         # Record the resolved app so capture_after= follow-ups re-target the same app rather than falling back
         # to the frontmost window.

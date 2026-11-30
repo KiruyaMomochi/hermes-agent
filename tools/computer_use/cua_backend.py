@@ -122,17 +122,28 @@ def _computer_use_max_image_dimension() -> Optional[int]:
         dim = 1456
     return dim if dim > 0 else None
 
-def desktop_identity(env: Optional[dict[str, str]] = None) -> str:
-    """The screen a backend spawned from ``env`` acts on: its DISPLAY (``''`` when none). Recorded next to the
-    cached backend so a Bot Desktop that starts (or restarts on another number) AFTER the backend was cached is
-    noticed — the cached cua-driver still points at the old seat or at no display at all. A running Bot Desktop
-    is that screen wherever it is hosted; one inside the terminal backend is not part of this machine's env."""
+def _normalize_cua_target(target: Optional[str]) -> Optional[str]:
+    return stripped if isinstance(target, str) and (stripped := target.strip()) else None
+
+
+def _is_remote_cua_target(target: Optional[str]) -> bool:
+    norm = _normalize_cua_target(target)
+    return norm is not None and norm != "local"
+
+
+def desktop_identity(env: Optional[dict[str, str]] = None, *, target: Optional[str] = None) -> str:
+    """The screen a backend spawned from ``env`` acts on: its DISPLAY (``''`` when none), or ``target:<id>``
+    for an explicit remote target. Recorded next to the cached backend so a Bot Desktop that starts (or
+    restarts on another number) AFTER a local backend was cached is noticed."""
+    norm_target = _normalize_cua_target(target)
+    if _is_remote_cua_target(norm_target):
+        return f"target:{norm_target}"
     if env is None:
         from bots.desktop import runtime as _bd_runtime
         if screen := _bd_runtime.published_env().get("DISPLAY"):
             _bd_runtime.touch_activity()
             return str(screen)
-        env = cua_driver_child_env()
+        env = cua_driver_child_env(target=norm_target)
     return str(env.get("DISPLAY") or "")
 
 
@@ -141,20 +152,23 @@ def backend_display_stale(recorded: str, current: str) -> bool:
     return (recorded or "") != (current or "")
 
 
-def cua_driver_child_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+def cua_driver_child_env(base_env: Optional[dict[str, str]] = None, *, target: Optional[str] = None) -> dict[str, str]:
     """Env for spawning cua-driver: ``base_env`` (default ``os.environ``) plus ``CUA_DRIVER_RS_TELEMETRY_ENABLED=0``
-    unless the user opted in, plus the native-Wayland bridge (``computer_use.native_wayland`` config opt-in, only when
-    the child has a Wayland display). Used by every spawn site (MCP, status, doctor, install) so CLI and gateway
-    runtimes share one policy."""
+    unless the user opted in, plus ``CUA_TARGET`` when an explicit desktop target is requested, plus the
+    native-Wayland bridge on local Wayland sessions. Used by every spawn site so CLI and gateway share one policy."""
+    norm_target = _normalize_cua_target(target)
+    remote = _is_remote_cua_target(norm_target)
     env = dict(os.environ if base_env is None else base_env)
-    # A running Bot Desktop for this profile owns the agent's screen: DISPLAY/XAUTHORITY/DBUS point there so
-    # cua-driver never acts on a seat the human is sitting at (#90374 class) and headless hosts get a display.
-    from bots.desktop.runtime import desktop_env as _bot_desktop_env
-    env = _bot_desktop_env(env)
+    if not remote:
+        # A running Bot Desktop for this profile owns the agent's local screen.
+        from bots.desktop.runtime import desktop_env as _bot_desktop_env
+        env = _bot_desktop_env(env)
     if _cua_telemetry_disabled():
         env[_CUA_TELEMETRY_ENV_VAR] = "0"
-    if sys.platform == "linux" and env.get("WAYLAND_DISPLAY") and bool(_computer_use_cfg().get("native_wayland", False)):
+    if not remote and sys.platform == "linux" and env.get("WAYLAND_DISPLAY") and bool(_computer_use_cfg().get("native_wayland", False)):
         env[_CUA_NATIVE_WAYLAND_ENV_VAR] = "1"
+    if norm_target is not None:
+        env["CUA_TARGET"] = norm_target
     return env
 
 def sandbox_mcp_invocation() -> Optional[tuple[tuple[str, list[str]], dict[str, str]]]:
@@ -179,10 +193,10 @@ def sandbox_mcp_invocation() -> Optional[tuple[tuple[str, list[str]], dict[str, 
     return (command, args), {"PATH": os.environ.get("PATH", "")}
 
 
-def sanitized_cua_driver_env() -> dict[str, str]:
+def sanitized_cua_driver_env(*, target: Optional[str] = None) -> dict[str, str]:
     """``cua_driver_child_env()`` with Hermes provider secrets stripped — cua-driver is a third-party binary and must
     never inherit API keys. Falls back to the unsanitized telemetry env if the sanitizer can't import."""
-    env = cua_driver_child_env()
+    env = cua_driver_child_env(target=target)
     with contextlib.suppress(Exception):
         # cua-driver is a third-party binary — never hand it provider API keys via inherited env (same
         # policy as the manifest probe and MCP spawn; #53503/#55709/#58889 lineage).
@@ -204,18 +218,22 @@ def _run_quiet(argv: list[str], *, timeout: float, swallow: Any = (), **kw: Any)
     except swallow:
         return None
 
-def _run_driver(driver_cmd: str, *args: str, timeout: float, swallow: Any = ()) -> Any:
+def _run_driver(driver_cmd: str, *args: str, timeout: float, swallow: Any = (),
+                target: Optional[str] = None) -> Any:
     """Run a short cua-driver verb with the sanitized env and hidden window."""
     return _run_quiet([driver_cmd, *args], timeout=timeout, swallow=swallow, encoding="utf-8",
-                      errors="replace", creationflags=windows_hide_flags(), env=sanitized_cua_driver_env())
+                      errors="replace", creationflags=windows_hide_flags(),
+                      env=sanitized_cua_driver_env(target=target))
 
-def cua_daemon_listening(driver_cmd: str, socket_path: Optional[str] = None, *, timeout: float = 3.0) -> Optional[bool]:
+def cua_daemon_listening(driver_cmd: str, socket_path: Optional[str] = None, *, timeout: float = 3.0,
+                         target: Optional[str] = None) -> Optional[bool]:
     """Socket-level liveness of a ``cua-driver serve`` daemon: ``cua-driver status`` connects to the daemon
     socket (the driver's default, or ``socket_path``) and exits 0 only when a daemon answers. False when the
     CLI reports the daemon is not running, None when the probe itself failed (unknown). Never raises.
     The binary-level runtime contract (``manifest``) cannot see this — a dead daemon looks healthy there (#114748)."""
     args = ("status", "--socket", socket_path) if socket_path else ("status",)
-    proc = _run_driver(driver_cmd, *args, timeout=timeout, swallow=(OSError, subprocess.SubprocessError))
+    proc = _run_driver(driver_cmd, *args, timeout=timeout, swallow=(OSError, subprocess.SubprocessError),
+                       **({"target": target} if target is not None else {}))
     if proc is None:
         return None
     if proc.returncode == 0:
@@ -240,8 +258,11 @@ def _linux_session_locked() -> Optional[bool]:
     except Exception:
         return None
 
-def _empty_discovery_reason() -> str:
+def _empty_discovery_reason(target: Optional[str] = None) -> str:
     """One-line diagnosis for 'window discovery found nothing'."""
+    if _is_remote_cua_target(target):
+        return ("window discovery returned no windows on the remote target; verify the target desktop session "
+                "is unlocked and reachable")
     if _linux_session_locked() is True:
         return ("the desktop session is LOCKED (loginctl LockedHint=yes) — unlock the screen; "
                 "a locked compositor hides windows and freezes app renderers")
@@ -255,21 +276,27 @@ def _empty_discovery_reason() -> str:
 class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
     """Default computer-use backend. Cross-platform via cua-driver MCP."""
 
-    def __init__(self, permission_mode: str = "standard") -> None:
+    target: Optional[str] = None
+
+    def __init__(self, permission_mode: str = "standard", target: Optional[str] = None) -> None:
         if permission_mode not in {"standard", "bounded", "unrestricted"}:
             raise ValueError(f"unsupported cua-driver permission mode: {permission_mode}")
         self.permission_mode = permission_mode
+        self.target: Optional[str] = _normalize_cua_target(target)
+        remote = _is_remote_cua_target(self.target)
         self._embedded_daemon: Optional[_EmbeddedCuaDaemon] = None
-        if permission_mode != "standard":
+        if permission_mode != "standard" and not remote:
             # Manifest: mandatory for bounded (the daemon validates it), optional for unrestricted where it still
-            # caps what an approval-bypassed run may touch.
+            # caps what an approval-bypassed run may touch. Remote targets run over launcher wrappers (e.g. SSH
+            # direct or remote user-session pipes) where a local embedded daemon socket does not apply.
             raw = _computer_use_cfg().get("capability_manifest")
             # Resolve at daemon launch, after start() reconciles the PM pin.
             self._embedded_daemon = _EmbeddedCuaDaemon(
                 "", permission_mode,
-                capability_manifest=raw.strip() if isinstance(raw, str) and raw.strip() else None)
+                capability_manifest=raw.strip() if isinstance(raw, str) and raw.strip() else None,
+                target=self.target)
         self._bridge = _AsyncBridge()
-        self._session = _CuaDriverSession(self._bridge, self._embedded_daemon)
+        self._session = _CuaDriverSession(self._bridge, self._embedded_daemon, target=self.target)
         # Sticky target (set by capture()/focus_app(), used by actions): `_active_pid`, `_active_window_id`, `_last_app`,
         # `_last_target` (exact identity for capture_after — Linux app names may be generic, e.g. several unrelated Qt
         # windows all say Qt6Application), `_snapshot_tokens` (element_index -> element_token, attached to actions so
@@ -289,13 +316,15 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         # binary (if any) is not the one that will run, so neither its acquisition nor its contract
         # matters. On the host, runtime acquisition is on-demand, never the explicit install command
         # (which may elevate for host setup and bypass the lazy-install gate).
-        if sandbox_mcp_invocation() is not None:
+        remote = _is_remote_cua_target(self.target)
+        if not remote and sandbox_mcp_invocation() is not None:
             contract = {"ready": True}
         else:
             if not os.environ.get(_CUA_DRIVER_CMD_ENV, "").strip():
                 from pm import ensure
                 ensure("cua-driver")
-            contract = cua_driver_runtime_contract_status()
+            contract = (cua_driver_runtime_contract_status(target=self.target)
+                        if self.target is not None else cua_driver_runtime_contract_status())
         if not contract.get("ready"):
             raise RuntimeError(f"cua-driver is not ready: {contract.get('reason') or 'runtime contract is incomplete'}. "
                                + ("Update the binary selected by HERMES_CUA_DRIVER_CMD or remove that override."

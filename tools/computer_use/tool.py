@@ -114,13 +114,24 @@ def _screenshot_dedup_check(session_id: str, digest: str, target: tuple[str, str
         _last_screenshot_state[session_id] = {"digest": digest, "target": target, "streak": 0}
         return False
 
+def _normalize_target(raw: Any) -> Optional[str]:
+    """Canonical non-empty target desktop identifier, else None (omitted / placeholder "")."""
+    return stripped if isinstance(raw, str) and (stripped := raw.strip()) else None
+
+def _is_remote_target(target: Optional[str]) -> bool:
+    return target is not None and target != "local"
+
+def _session_owns_cache_key(sid: str, key: str) -> bool:
+    return key == sid or key.startswith(f"{sid}\x00")
+
 def _reset_screenshot_dedup(session_id: Optional[str] = None) -> None:
-    """Forget dedup state (all sessions, or one scoped key)."""
+    """Forget dedup state (all sessions, or one scoped key plus any per-target keys)."""
     with _screenshot_dedup_lock:
         if session_id is None:
             _last_screenshot_state.clear()
         else:
-            _last_screenshot_state.pop(session_id, None)
+            for key in [k for k in _last_screenshot_state if _session_owns_cache_key(session_id, k)]:
+                _last_screenshot_state.pop(key, None)
 
 def reset_screenshot_dedup(session_id: str) -> None:
     """Compaction boundary hook (mirrors ``reset_file_dedup``): the summary may have dropped the frame an
@@ -155,15 +166,28 @@ def _cua_permission_mode(session_id: str) -> str:
             return "unrestricted"
     return configured
 
-def _new_backend(permission_mode: str) -> ComputerUseBackend:
+def _new_backend(permission_mode: str, target: Optional[str] = None) -> ComputerUseBackend:
     from plugins.computer_use import get_active_provider
-    return get_active_provider().create_backend(permission_mode=permission_mode)
+    provider = get_active_provider()
+    if target is None:
+        return provider.create_backend(permission_mode=permission_mode)
+    import inspect
+    params = inspect.signature(provider.create_backend).parameters
+    if "target" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return provider.create_backend(permission_mode=permission_mode, target=target)
+    return provider.create_backend(permission_mode=permission_mode)
 
-def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str) -> ComputerUseBackend:
-    """Record a backend in the session caches. Caller holds ``_backend_lock``."""
+def _target_display_identity(target: Optional[str] = None) -> str:
+    if _is_remote_target(target):
+        return f"target:{target}"
     from tools.computer_use.cua_backend import desktop_identity
+    return desktop_identity(target=target) if target is not None else desktop_identity()
+
+def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str,
+                     target: Optional[str] = None) -> ComputerUseBackend:
+    """Record a backend in the session caches. Caller holds ``_backend_lock``."""
     _backends[sid], _backend_permission_modes[sid] = backend, permission_mode
-    _backend_displays[sid] = desktop_identity()
+    _backend_displays[sid] = _target_display_identity(target)
     _backend_call_locks[sid] = threading.RLock()
     return backend
 
@@ -191,68 +215,85 @@ def _scoped_sid(session_id: str) -> str:
     sid = str(session_id or "")
     return sid if get_hermes_home_override() is None else f"{sid}@{hermes_home_key()}"
 
-def _get_backend(session_id: str = "") -> ComputerUseBackend:
-    bare_sid, sid = str(session_id or ""), _scoped_sid(session_id)
+def _backend_cache_key(session_id: str, target: Optional[str] = None) -> str:
+    sid = _scoped_sid(session_id)
+    norm = _normalize_target(target)
+    return sid if norm is None else f"{sid}\x00{norm}"
+
+def _get_backend(session_id: str = "", target: Optional[str] = None) -> ComputerUseBackend:
+    norm_target = _normalize_target(target)
+    bare_sid, cache_key = str(session_id or ""), _backend_cache_key(session_id, norm_target)
     while True:
         with _backend_lock:
             # Mode resolved under the cache lock; YOLO mutation never holds the approval lock while releasing it.
             permission_mode = _cua_permission_mode(bare_sid)  # approval state is keyed by the Hermes session id
-            if (cached := _backends.get(sid)) is None:
-                backend = _new_backend(permission_mode)
+            if (cached := _backends.get(cache_key)) is None:
+                backend = (_new_backend(permission_mode) if norm_target is None
+                           else _new_backend(permission_mode, target=norm_target))
                 backend.start()  # under the cache lock: one backend per session; a concurrent toggle releases it
-                return _install_backend(sid, backend, permission_mode)
-            from tools.computer_use.cua_backend import backend_display_stale, desktop_identity
-            if (_backend_permission_modes.get(sid, "standard") == permission_mode
-                    and not backend_display_stale(_backend_displays.get(sid, ""), desktop_identity())):
+                return _install_backend(cache_key, backend, permission_mode, target=norm_target)
+            from tools.computer_use.cua_backend import backend_display_stale
+            if (_backend_permission_modes.get(cache_key, "standard") == permission_mode
+                    and not backend_display_stale(_backend_displays.get(cache_key, ""),
+                                                  _target_display_identity(norm_target))):
                 return cached
             # Cua's mode and DISPLAY are fixed at daemon startup: a /yolo toggle, or a Bot Desktop that started
             # (or moved) after this backend was cached, replaces only this session's backend.
-            _, stale_lock = _detach_locked(sid)  # stopped outside the cache lock; the loop re-reads the mode first
+            _, stale_lock = _detach_locked(cache_key)  # stopped outside the cache lock; the loop re-reads the mode first
         _stop_backend(cached, stale_lock, lambda e: None)
 
 @contextlib.contextmanager
-def _backend_for_call(session_id: str = "") -> Iterator[ComputerUseBackend]:
+def _backend_for_call(session_id: str = "", target: Optional[str] = None) -> Iterator[ComputerUseBackend]:
     """Hold a live backend through dispatch, retrying admission but never an action.
 
     A display/mode change or release can retire a backend before lock lookup or
     while a caller waits. Revalidate AFTER acquiring its profile-scoped call
     lock; teardown needs that same lock. Never wait under the global cache lock.
     """
-    from tools.computer_use.cua_backend import backend_display_stale, desktop_identity
+    from tools.computer_use.cua_backend import backend_display_stale
 
-    sid = _scoped_sid(session_id)
+    norm_target = _normalize_target(target)
+    cache_key = _backend_cache_key(session_id, norm_target)
     while True:
-        backend = _get_backend(session_id=session_id)
+        backend = (_get_backend(session_id=session_id) if norm_target is None
+                   else _get_backend(session_id=session_id, target=norm_target))
         with _backend_lock:
-            if _backends.get(sid) is not backend:
+            if _backends.get(cache_key) is not backend:
                 continue
-            call_lock = _backend_call_locks[sid]
+            call_lock = _backend_call_locks[cache_key]
         with call_lock:
             with _backend_lock:
-                if (_backends.get(sid) is not backend
-                        or _backend_call_locks.get(sid) is not call_lock):
+                if (_backends.get(cache_key) is not backend
+                        or _backend_call_locks.get(cache_key) is not call_lock):
                     continue
                 # A queued call can outlive a display/config change even when
                 # no other caller has replaced the cached backend yet.
-                if (_backend_permission_modes.get(sid) != _cua_permission_mode(str(session_id or ""))
-                        or backend_display_stale(_backend_displays.get(sid, ""), desktop_identity())):
+                if (_backend_permission_modes.get(cache_key) != _cua_permission_mode(str(session_id or ""))
+                        or backend_display_stale(_backend_displays.get(cache_key, ""),
+                                                 _target_display_identity(norm_target))):
                     continue
             yield backend
             return
 
 
 def release_computer_use_session(session_id: str) -> bool:
-    """Release one session-owned backend (lifecycle seam for hosts/plugins); idempotent, True iff one was released.
+    """Release all session-owned backends (lifecycle seam for hosts/plugins); idempotent, True iff any was released.
     Cache entries are removed BEFORE stopping so new lookups cannot retain the stale target/ref namespace. Approval
     grants are not touched here: they live in the shared store and die with ``approval.gate.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
+    detached: list[tuple[ComputerUseBackend, Optional[threading.RLock]]] = []
     with _backend_lock:
-        backend, call_lock = _detach_locked(sid)
-    if backend is None:
+        keys = [k for k in list(_backends) if _session_owns_cache_key(sid, k)]
+        for key in keys:
+            backend, call_lock = _detach_locked(key)
+            if backend is not None:
+                detached.append((backend, call_lock))
+    if not detached:
         return False
-    _stop_backend(backend, call_lock,
-                  lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=True))
+    for backend, call_lock in detached:
+        _stop_backend(backend, call_lock,
+                      lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=True))
     return True
 
 @atexit.register
@@ -282,6 +323,8 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
+    target = _normalize_target(args.get("target"))
+    remote_target = _is_remote_target(target)
     # Bot Desktop lease: while a human drives the screen every action, capture included, is refused.
     from bots.desktop import lease as _bd_lease
     from bots.desktop.runtime import ensure_started_for_tool as _bd_ensure_started
@@ -291,7 +334,8 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         admitted = _bd_lease.assert_agent_may_act()
     except _bd_lease.HumanHasControl as e:
         return _refused(e)
-    _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
+    if not remote_target:
+        _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
     if (err := _reject_unsafe(action, args)) is not None:
         return err
     scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
@@ -303,7 +347,8 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     # releases the admitted call lock on every dispatch return or exception.
     call = contextlib.ExitStack()
     try:
-        backend = call.enter_context(_backend_for_call(session_id))
+        backend = call.enter_context(_backend_for_call(session_id) if target is None
+                                     else _backend_for_call(session_id, target=target))
     except Exception as e:
         from plugins.computer_use import DEFAULT_BACKEND, configured_backend_name
         hint = ({"hint": "If the cua-driver binary is missing, run `hermes computer-use install`. If a Python "
@@ -395,13 +440,13 @@ def _do_scroll(backend, action, args, **delivery):
     return backend.scroll(direction=args.get("direction", "down"), amount=int(args.get("amount", 3)),
                           element=args.get("element"), **_scroll_xy(args), modifiers=args.get("modifiers"), **delivery)
 
-def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_):
+def _do_capture(backend, action, args, fence=lambda: None, session_id=None, target=None, **_):
     if (mode := str(args.get("mode", "som"))) not in {"som", "vision", "ax"}:
         return json.dumps({"error": f"bad mode {mode!r}; use som|vision|ax"})
     # pid/window_id forwarded only when given so older backends keep their defaults.
     cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
     fence()
-    return _capture_response(cap, session_id=session_id)
+    return _capture_response(cap, session_id=session_id, target=target)
 
 def _do_listing(backend, action, args, key, **_):
     return json.dumps({key: (items := getattr(backend, action)()), "count": len(items)})
@@ -471,10 +516,11 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
     # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
     # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
+    target = _normalize_target(args.get("target"))
     res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
-                                                 if spec.input else dict(fence=fence, session_id=session_id)))
+                                                 if spec.input else dict(fence=fence, session_id=session_id, target=target)))
     return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
-                                                                         session_id=session_id)
+                                                                         session_id=session_id, target=target)
 
 # ── Response shaping ────────────────────────────────────────────────────────
 def _classify_action_result(res: ActionResult) -> dict[str, Any]:
@@ -654,12 +700,12 @@ def _capture_digest(cap: CaptureResult) -> str:
                           + (cap.png_b64 or "").encode("ascii", "ignore")).hexdigest()
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
-                      session_id: Optional[str] = None) -> Any:
+                      session_id: Optional[str] = None, target: Optional[str] = None) -> Any:
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
     if v.has_image and session_id and _screenshot_dedup_check(
-            _scoped_sid(session_id), _capture_digest(cap), (str(cap.app or ""), str(cap.window_title or ""))):
+            _backend_cache_key(session_id, target), _capture_digest(cap), (str(cap.app or ""), str(cap.window_title or ""))):
         # Unchanged frame: same pixels for the same target in this session — no image (and no aux-vision call);
         # the text metadata is fresh and the note says which earlier result still applies.
         lines.append("  (screen unchanged since the previous capture — image omitted to save context; the previous "
@@ -698,7 +744,8 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
     return _text_capture_payload(v, "\n".join(lines), extra)
 
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
-                          fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
+                          fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None,
+                          target: Optional[str] = None) -> Any:
     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
     if not do_capture or not res.ok:
         return _text_response(res)
@@ -712,7 +759,7 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
-    resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    resp, payload = _capture_response(cap, session_id=session_id, target=target), _action_payload(res)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
         resp["content"][0]["text"] = resp["text_summary"] = json.dumps(payload) + "\n\n" + resp["text_summary"]
