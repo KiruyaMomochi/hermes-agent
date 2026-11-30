@@ -34,10 +34,12 @@ def _cb():
     from tools.computer_use import cua_backend
     return cua_backend
 
-def _driver_json(driver_cmd: str, *args: str, timeout: float) -> Optional[dict[str, Any]]:
+def _driver_json(driver_cmd: str, *args: str, timeout: float,
+                 target: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Run a driver verb and parse its stdout as a JSON object; None on spawn failure, empty stdout (older drivers
     print usage to stderr), unparseable or non-object output, or a non-zero exit."""
-    proc = _cb()._run_driver(driver_cmd, *args, timeout=timeout, swallow=Exception)
+    proc = _cb()._run_driver(driver_cmd, *args, timeout=timeout, swallow=Exception,
+                             **({"target": target} if target is not None else {}))
     out = (proc.stdout or "").strip() if proc is not None else ""
     return None if proc is None or not out or proc.returncode != 0 else _json_object(out)
 
@@ -92,22 +94,26 @@ def cua_driver_install_hint() -> str:
     return ("cua-driver is not installed. Install the pinned driver with:\n  hermes computer-use install\n"
             "Or run `hermes tools` and enable the Computer Use toolset to install it automatically.")
 
-def _mcp_args_with_overlay_flag(args: list[str], driver_cmd: str = _CUA_DRIVER_DEFAULT_CMD) -> list[str]:
+def _mcp_args_with_overlay_flag(args: list[str], driver_cmd: str = _CUA_DRIVER_DEFAULT_CMD, *,
+                                target: Optional[str] = None) -> list[str]:
     """Return *args* with ``--no-overlay`` appended when configured and supported."""
-    on = _cb()._cua_no_overlay() and _cua_driver_supports_no_overlay(driver_cmd)
+    norm_target = _cb()._normalize_cua_target(target)
+    on = _cb()._cua_no_overlay() and _cua_driver_supports_no_overlay(driver_cmd, norm_target)
     return [*args, "--no-overlay"] if on else list(args)
 
-@functools.lru_cache(maxsize=1)
-def _cua_driver_supports_no_overlay(driver_cmd: str) -> bool:
-    """True if ``<driver> --help`` mentions ``--no-overlay`` (probed once); older drivers reject unknown flags, which
-    would crash the MCP spawn."""
+@functools.lru_cache(maxsize=16)
+def _cua_driver_supports_no_overlay(driver_cmd: str, target: Optional[str] = None) -> bool:
+    """True if ``<driver> --help`` mentions ``--no-overlay`` (probed once per driver+target); older drivers reject
+    unknown flags, which would crash the MCP spawn."""
     try:
-        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0)
+        proc = _cb()._run_driver(driver_cmd, "--help", timeout=3.0,
+                                 **({"target": target} if target is not None else {}))
         return "--no-overlay" in (proc.stdout or "") + (proc.stderr or "")
     except Exception:
         return False
 
-def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0) -> tuple[str, list[str]]:
+def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0,
+                            target: Optional[str] = None) -> tuple[str, list[str]]:
     """``(command, args)`` that spawn cua-driver's stdio MCP server, asked of the driver itself via ``cua-driver
     manifest`` (``mcp_invocation``) so a subcommand rename keeps working. Falls back to ``(driver_cmd, ["mcp"])``
     on older drivers or any discovery failure — the wrapper must not refuse to start over a failed discovery hop.
@@ -122,7 +128,7 @@ def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0) -> tuple[s
     indefinitely when idle (#28152, #47032). Older drivers that don't recognise the flag will reject it;
     callers should fall back to the no-overlay invocation on spawn failure.
     """
-    manifest = _driver_json(driver_cmd, "manifest", timeout=timeout) or {}
+    manifest = _driver_json(driver_cmd, "manifest", timeout=timeout, target=target) or {}
     invocation = manifest.get("mcp_invocation")
     args = _valid_mcp_args(invocation)
     command = invocation.get("command") if args is not None and isinstance(invocation, dict) else None
@@ -133,7 +139,7 @@ def _resolve_mcp_invocation(driver_cmd: str, *, timeout: float = 6.0) -> tuple[s
     # not the system one.
     command = _wsl_windows_path_to_posix(command) if isinstance(command, str) and command else ""
     command = command if command and _has_path_separator(command) else driver_cmd
-    return command, _mcp_args_with_overlay_flag(args, driver_cmd=command)
+    return command, _mcp_args_with_overlay_flag(args, driver_cmd=command, target=target)
 
 def _manifest_contract_reason(manifest: Optional[dict[str, Any]]) -> str:
     """Why a parsed manifest fails the 0.20 contract, or ``""`` when it passes (version floor, MCP launch
@@ -157,14 +163,16 @@ def _manifest_contract_reason(manifest: Optional[dict[str, Any]]) -> str:
                for arg in sorted(required - advertised.get(command, set()))]
     return "driver manifest is missing: " + ", ".join(missing) if missing else ""
 
-def cua_driver_runtime_contract_status(binary: Optional[str] = None) -> dict[str, Any]:
+def cua_driver_runtime_contract_status(binary: Optional[str] = None, *,
+                                       target: Optional[str] = None) -> dict[str, Any]:
     """Report whether a local driver can host Hermes' 0.20 integration."""
     resolved = binary or resolve_cua_driver_cmd()
     version: Optional[str] = None
     reason = "cua-driver is not installed"
     if resolved:
         try:
-            result = _cb()._run_driver(resolved, "manifest", timeout=15.0 if sys.platform == "win32" else 5.0)
+            result = _cb()._run_driver(resolved, "manifest", timeout=15.0 if sys.platform == "win32" else 5.0,
+                                       **({"target": target} if target is not None else {}))
         except (OSError, subprocess.SubprocessError) as exc:
             result, reason = None, f"manifest check failed: {exc}"
         if result is not None and result.returncode != 0:

@@ -11,9 +11,11 @@ class CuaDriverProvider(ComputerUseProvider):
     name = "cua"
     display_name = "cua-driver (background)"
 
-    def create_backend(self, *, permission_mode: str) -> ComputerUseBackend:
+    def create_backend(self, *, permission_mode: str, target: str | None = None) -> ComputerUseBackend:
         from tools.computer_use.cua_backend import CuaDriverBackend
-        return CuaDriverBackend(permission_mode=permission_mode)
+        if target is None:
+            return CuaDriverBackend(permission_mode=permission_mode)
+        return CuaDriverBackend(permission_mode=permission_mode, target=target)
 
     def is_available(self) -> bool:
         """macOS/Windows/Linux + cua-driver binary (or env override). `hermes computer-use doctor` names blocked checks."""
