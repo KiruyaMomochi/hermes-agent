@@ -5,11 +5,15 @@ skips when no C toolchain / extension loading is available.
 """
 
 from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.messages import append_message
+from persistence.sqlite.conversation._store.compression import publish_compression_child
+from persistence.sqlite.conversation._store.messages import (
+    append_message, append_messages_batch, get_messages, replace_messages,
+)
 from persistence.sqlite.conversation._store.search import _describe_search_path
 from persistence.sqlite.conversation._store.search import fts_cjk_rebuild_status
 from persistence.sqlite.conversation._store.search import search_messages
 from persistence.sqlite.conversation._store.sessions import create_session
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -70,6 +74,56 @@ def test_two_char_korean_hits_cjk_index(db):
     assert rows and "웅기" in rows[0]["snippet"]
     rows = search_messages(db, "일본", limit=10)
     assert rows
+
+
+@pytest.mark.parametrize("ensure_ascii", [False, True], ids=["raw", "escaped"])
+def test_cjk_in_tool_arguments_is_searchable(db, ensure_ascii):
+    args = {"command": 'OwnerInfo "誰准你偷偷擦掉的♡" /data/local/tmp/oi.dex',
+            "literal": r"\u5077", "path": "C:\\tmp\\oi.dex"}
+    arguments = json.dumps(args, ensure_ascii=ensure_ascii)
+    calls = [{"id": "call_cjk", "type": "function",
+              "function": {"name": "terminal", "arguments": arguments}}]
+    row_id = append_message(db, "s1", role="assistant", content=None, tool_calls=calls)
+
+    assert _describe_search_path(db, "偷偷擦掉") == "fts_cjk"
+    assert [r["id"] for r in search_messages(db, "偷偷擦掉")] == [row_id]
+    stored = db._read_one("SELECT tool_calls, display_identity FROM messages WHERE id = ?", (row_id,))
+    assert "誰准你偷偷擦掉的♡" in stored["tool_calls"]
+    loaded = get_messages(db, "s1")
+    assert json.loads(loaded[-1]["tool_calls"][0]["function"]["arguments"]) == args
+    assert calls[0]["function"]["arguments"] == arguments  # No mutation of live model history.
+
+    loaded[-1]["tool_calls"] = calls  # A live flush can still carry the provider's escaped spelling.
+    replace_messages(db, "s1", loaded, archive_dropped=True)
+    again = db._read_one("SELECT tool_calls, display_identity, active FROM messages WHERE id = ?", (row_id,))
+    assert again["active"] == 1
+    assert again["display_identity"] == stored["display_identity"]
+    assert again["tool_calls"] == stored["tool_calls"]
+    assert [r["id"] for r in search_messages(db, "偷偷擦掉")] == [row_id]
+
+
+def test_batch_tool_arguments_survive_rotation_and_keep_display_identity(db):
+    args = {"command": "誰准你偷偷擦掉的♡", "literal": r"\u5077", "surrogate": "\ud800"}
+    calls = [
+        {"id": "valid", "type": "function",
+         "function": {"name": "terminal", "arguments": json.dumps(args)}},
+        {"id": "partial", "type": "function",
+         "function": {"name": "terminal", "arguments": r'{"command": "\u5077'}},
+    ]
+    create_session(db, session_id="batch", source="cli", model="m")
+    append_messages_batch(db, "batch", [{"role": "assistant", "content": None, "tool_calls": calls}])
+    original = get_messages(db, "batch")[0]
+    carried = {"role": "assistant", "content": None, "tool_calls": calls}
+    publish_compression_child(db, parent_session_id="batch", child_session_id="child", source="cli",
+                              messages=[carried], require_compression_lease=False)
+
+    assert carried["timestamp"] == original["timestamp"]
+    display = get_messages(db, "child", include_ancestors=True, include_compacted=True)
+    assert len(display) == 1
+    assert json.loads(display[0]["tool_calls"][0]["function"]["arguments"]) == args
+    assert display[0]["tool_calls"][1] == calls[1]
+    assert _describe_search_path(db, "偷偷") == "fts_cjk"
+    assert search_messages(db, "偷偷", session_ids=["child"])
 
 
 def test_mixed_and_ascii_queries(db):

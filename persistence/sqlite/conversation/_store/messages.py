@@ -34,7 +34,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _encode_tool_calls, _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -201,7 +201,7 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         content, refs = image_content(content, str(holder.db_path))
         msg["image_refs"] = refs
     encoded_content = _encode_content(content)
-    encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
+    encoded_tool_calls = _encode_tool_calls(tool_calls)
     encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
     display_metadata = msg.get("display_metadata")
     if msg.get(DATA_USE) and isinstance(display_metadata, (dict, type(None))):
@@ -580,13 +580,14 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         for row in conn.execute(
                 "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
                 "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
-            donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
+            donors.setdefault((row["role"], row["content"], row["tool_call_id"],
+                _encode_tool_calls(_parse_tool_calls(row["tool_calls"])),
                 row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
             msg = messages[i]
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
             key = (msg.get("role", "unknown"), _encode_content(msg.get("content")),
-                msg.get("tool_call_id"), json.dumps(tool_calls) if tool_calls else None,
+                msg.get("tool_call_id"), _encode_tool_calls(tool_calls),
                 _scrub_surrogates(msg.get("tool_name")))
             queue = donors.get(key)
             if queue:
@@ -733,7 +734,7 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
     kept-prefix match compares. *content* is passed through the loader's lens first so a message
     read back from the DB matches the row it came from."""
     return (role, _encode_content(_loaded_view_content(role, content)), tool_call_id,
-            json.dumps(tool_calls) if tool_calls else None)
+            _encode_tool_calls(tool_calls))
 
 
 def _stamp_kept_live_prefix(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:

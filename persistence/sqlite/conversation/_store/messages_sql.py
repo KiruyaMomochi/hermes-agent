@@ -128,6 +128,32 @@ def _parse_tool_calls(tool_calls: Any) -> Any:
         return []
 
 
+def _encode_tool_calls(tool_calls: Any) -> str | None:
+    """Keep both JSON layers searchable without mutating the caller's tool calls.
+
+    Providers often hand us ASCII-escaped function.arguments strings. Decode only
+    that JSON layer, never literal backslashes inside argument values. Invalid or
+    partial arguments remain verbatim; lone surrogates stay JSON-escaped for SQLite.
+    """
+    if not tool_calls:
+        return None
+    if isinstance(tool_calls, list):
+        normalized = []
+        for call in tool_calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            arguments = function.get("arguments") if isinstance(function, dict) else None
+            if isinstance(function, dict) and isinstance(arguments, str) and "\\u" in arguments:
+                try:
+                    arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
+                except (ValueError, RecursionError):
+                    pass  # Partial provider JSON must still round-trip unchanged.
+                else:
+                    call = {**call, "function": {**function, "arguments": arguments}}
+            normalized.append(call)
+        tool_calls = normalized
+    return json.dumps(tool_calls, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _tool_calls_count(tool_calls: Any) -> int:
     return 0 if tool_calls is None else (len(tool_calls) if isinstance(tool_calls, list) else 1)
 
