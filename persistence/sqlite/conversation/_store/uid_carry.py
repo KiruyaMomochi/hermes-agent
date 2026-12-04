@@ -180,8 +180,10 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
     order so two identical-content turns cannot both grab the same parent row. Best-effort: on any error
     the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
     """
-    from persistence.sqlite.conversation._store.messages import _encode_content, _parse_tool_calls, _scrub_surrogates
-    import json
+    from persistence.sqlite.conversation._store.image_refs import restored_content
+    from persistence.sqlite.conversation._store.messages import (
+        _decode_content, _parse_tool_calls, _row_identity, _scrub_surrogates,
+    )
 
     # Rotation is a separate lineage contract (#59661). Keep its pre-uid handoff compatibility
     # for callers supplying no identifiers. Never use it for an in-place carry or an identified row.
@@ -193,17 +195,20 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
             return
         donors: dict[tuple[Any, ...], list[Any]] = {}
         for row in conn.execute(
-                "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
+                "SELECT id, role, content, image_refs, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
                 "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
             if row["id"] in consumed:
                 continue
-            donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
+            donors.setdefault((
+                *_row_identity(row["role"], restored_content(row, str(holder.db_path), _decode_content),
+                               row["tool_call_id"], _parse_tool_calls(row["tool_calls"])),
                 row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
             msg = messages[i]
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
-            key = (msg.get("role", "unknown"), _encode_content(msg.get("content")),
-                msg.get("tool_call_id"), json.dumps(tool_calls) if tool_calls else None,
+            key = (
+                *_row_identity(msg.get("role", "unknown"), msg.get("content"),
+                               msg.get("tool_call_id"), tool_calls),
                 _scrub_surrogates(msg.get("tool_name")))
             queue = donors.get(key)
             if queue:
