@@ -539,9 +539,11 @@ AI_STUDIO, VERTEX = "https://generativelanguage.googleapis.com/v1beta", "https:/
     # A per-model setting matches the id as configured or its bare form.
     ({"models": {"google/gemini-3.8-flash": {"gemini_api": "generate_content"}}}, "google/gemini-3.8-flash", AI_STUDIO, "generate"),
     ({"models": {"gemini-3.8-flash": {"gemini_api": "generate_content"}}}, "google/gemini-3.8-flash", AI_STUDIO, "generate"),
-    # Interactions exists only on the AI Studio host.
+    # Interactions exists only on the AI Studio host in auto mode; explicit interactions works on custom proxies (not Vertex).
     ({}, "gemini-3.8-flash", VERTEX, "generate"),
     ({"gemini_api": "interactions"}, "gemini-3.8-flash", VERTEX, "generate"),
+    ({}, "gemini-3.8-flash", "https://ai.example.test/genai/v1beta", "generate"),
+    ({"gemini_api": "interactions"}, "gemini-3.8-flash", "https://ai.example.test/genai_passthrough/v1beta", "interactions"),
 ])
 def test_per_model_routing(gemini, config, settings, model, base, expected):
     config["providers"] = {"gemini": settings}

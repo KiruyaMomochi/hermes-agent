@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 PROVIDER_ID = "gemini"
 API_INTERACTIONS, API_GENERATE_CONTENT, API_AUTO = "interactions", "generate_content", "auto"
 _INTERACTIONS_HOST = "generativelanguage.googleapis.com"
+_VERTEX_HOST = "aiplatform.googleapis.com"
 
 
 def _configured_api(model: str, bare: str) -> str:
@@ -56,12 +57,15 @@ def _configured_api(model: str, bare: str) -> str:
 
 
 def uses_interactions(model: str, base_url: str) -> bool:
-    if _INTERACTIONS_HOST not in str(base_url or "").lower():
+    lower_base = str(base_url or "").lower()
+    if _VERTEX_HOST in lower_base:
         return False
     bare = bare_gemini_model_id(model)
     choice = _configured_api((model or "").strip(), bare)
-    # ``auto``: the models that take ``thinking_level`` (Gemini 3+ and the ``-latest`` aliases).
-    return choice == API_INTERACTIONS or (choice == API_AUTO and gemini_uses_thinking_level(bare))
+    if choice == API_INTERACTIONS:
+        return True
+    # ``auto``: the models that take ``thinking_level`` (Gemini 3+ and the ``-latest`` aliases), on AI Studio only.
+    return choice == API_AUTO and _INTERACTIONS_HOST in lower_base and gemini_uses_thinking_level(bare)
 
 
 class GeminiClient(GeminiNativeClient):
