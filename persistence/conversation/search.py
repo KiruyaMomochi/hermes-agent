@@ -106,8 +106,10 @@ class SessionSearch(Protocol):
         """One non-blocking attempt to finish the index recovery this handle deferred at open; True only when the index was rebuilt and serves again. False when nothing was deferred, inside the backoff window (restarted when the set of other processes holding the store changes), when admission is denied, on a read-only or quarantined store, or when the attempt fails. Never raises."""
         ...
 
-    def search_messages(self, query: str, *, source_filter: Optional[Sequence[str]] = None, exclude_sources: Optional[Sequence[str]] = None, role_filter: Optional[Sequence[str]] = None, limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False, fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None) -> tuple[SearchHit, ...]:
-        """The hits of ``query`` under the filters, ordered by ``sort`` and paged by ``limit`` / ``offset`` (module docstring). ``fields`` given as a string raises ``TypeError`` and naming an unknown field ``ValueError``, both before the query is read; a query matching nothing returns ``()``."""
+    def search_messages(self, query: str, *, source_filter: Optional[Sequence[str]] = None, exclude_sources: Optional[Sequence[str]] = None, role_filter: Optional[Sequence[str]] = None, limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False, fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None, tool_names: Optional[Sequence[str]] = None) -> tuple[SearchHit, ...]:
+        """With ``tool_names``, search only named calls' arguments or named tool outputs by
+        boolean substring matching, newest-first unless OLDEST. An empty query lists calls;
+        an empty tool_names sequence matches nothing. Otherwise, the hits of ``query`` under the filters, ordered by ``sort`` and paged by ``limit`` / ``offset`` (module docstring). ``fields`` given as a string raises ``TypeError`` and naming an unknown field ``ValueError``, both before the query is read; a query matching nothing returns ``()``."""
         ...
 
     def any_term_query(self, query: str) -> Optional[str]:

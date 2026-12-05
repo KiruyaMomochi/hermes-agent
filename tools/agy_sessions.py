@@ -225,16 +225,42 @@ def _shape(message: Message, cap: int | None = None, anchor=None, redact=lambda 
     return result
 
 
-def read(session_id: str, around_message_id=None, window=5) -> str:
+def read(session_id: str, around_message_id=None, window=None, *, query="", tool_name=None, limit=None, detail="adaptive",
+         role_filter=None, sort=None) -> str:
     matches = conversations(session_id)
     if not matches:
         return json.dumps({"success": False, "error": f"session_id not found: {session_id}"})
+    explicit_window = window is not None
+    try:
+        window = max(0, min(int(window if window is not None else 5), 20))
+    except (ValueError, TypeError):
+        window = 5
     conv = matches[0]
     messages, total = conv.messages, len(conv.messages)
     result = {"success": True, "session_id": session_id, "source": "agy", "title": conv.title,
               "started_at": conv.started_at, "last_activity": conv.last_activity, "message_count": total,
               "link": f"@session:default/{session_id}",
               "session_meta": {"when": conv.started_at, "source": "agy", "title": conv.title, "model": "unknown"}}
+    if around_message_id is None and (query.strip() or tool_name):
+        from agent.redact import redact_derived_text
+        # Exported transcripts retain dialogue, not structured tool invocations.
+        try:
+            tree = _query_tree(query) if query.strip() else None
+        except ValueError:
+            tree = None
+        roles = {r.strip() for r in role_filter.split(",")} if role_filter else {"user", "assistant"}
+        matches = [] if tool_name or tree is None else [
+            i for i, m in enumerate(messages) if m.role in roles and _matches(tree, m.content)]
+        if sort == "newest":
+            matches.reverse()
+        count = max(1, min(limit if limit is not None else 3, 10))
+        entries = [_discover(conv, i, redact_derived_text, window=window) for i in matches[:count]]
+        if not explicit_window and detail != "full":
+            for entry in entries[1:]:
+                entry.update(detail="compact", bookend_start=[], bookend_end=[],
+                             messages=[m for m in entry["messages"] if m["id"] == entry["match_message_id"]])
+        return json.dumps({"success": True, "mode": "discover", "session_id": session_id,
+                           "query": query, "detail": detail, "results": entries, "count": len(entries)}, ensure_ascii=False)
     if around_message_id is None:
         truncated = total > 30
         result.update(mode="read", truncated=truncated,
@@ -246,10 +272,6 @@ def read(session_id: str, around_message_id=None, window=5) -> str:
             anchor = int(around_message_id)
         except (ValueError, TypeError):
             return json.dumps({"success": False, "error": "scroll requires integer around_message_id"})
-        try:
-            window = max(1, min(int(window), 20))
-        except (ValueError, TypeError):
-            window = 5
         center = min(range(total), key=lambda i: abs(messages[i].id - anchor))
         start, end = max(0, center - window), min(total, center + window + 1)
         result.update(mode="scroll", around_message_id=messages[center].id, window=window,
@@ -334,27 +356,28 @@ def _browse(conv: Conversation, redact: Callable) -> dict:
             "link": f"@session:default/{conv.session_id}"}
 
 
-def _discover(conv: Conversation, center: int, redact: Callable) -> dict:
+def _discover(conv: Conversation, center: int, redact: Callable, window: int = 5) -> dict:
     messages, anchor = conv.messages, conv.messages[center]
-    start, end = max(0, center - 5), min(len(messages), center + 6)
+    start, end = max(0, center - window), min(len(messages), center + window + 1)
     return {**_browse(conv, redact), "when": conv.started_at, "model": "unknown",
             "matched_role": anchor.role, "match_message_id": anchor.id,
             "snippet": redact(anchor.content)[:300],
-            "bookend_start": [_shape(m, 1200, redact=redact) for m in messages[:3]],
+            "bookend_start": [_shape(m, 1200, redact=redact) for m in messages[:3]] if window else [],
             "messages": [_shape(m, 4000, anchor.id, redact) for m in messages[start:end]],
-            "bookend_end": [_shape(m, 1200, redact=redact) for m in messages[-3:]],
+            "bookend_end": [_shape(m, 1200, redact=redact) for m in messages[-3:]] if window else [],
             "messages_before": start, "messages_after": len(messages) - end, "detail": "full"}
 
 
 def merge(payload: str, *, limit: int, redact: Callable, started: Callable, hydrate: Callable, role_filter=None,
-          sort=None, after_ts=None, before_ts=None, exclude_session_ids=None, current_session_id=None) -> str:
+          sort=None, after_ts=None, before_ts=None, exclude_session_ids=None, current_session_id=None,
+          window=5, tool_names=None) -> str:
     """Merge bounded native results, retaining native ranking within its source.
 
     BM25 scores cannot be compared to unindexed transcripts: relevance uses a stable
     round-robin merge, with automation still demoted. Temporal sort is global.
     """
     data = json.loads(payload)
-    if not data.get("success"):
+    if tool_names or not data.get("success"):
         return payload
     browse = data["mode"] == "browse"
     available = conversations()
@@ -380,7 +403,7 @@ def merge(payload: str, *, limit: int, redact: Callable, started: Callable, hydr
             continue
         center = next((i for i, m in enumerate(conv.messages) if m.role in roles and _matches(tree, m.content)), None)
         if center is not None:
-            external.append(_discover(conv, center, redact))
+            external.append(_discover(conv, center, redact, window=window))
     native = data["results"]
     if not external:
         return payload
