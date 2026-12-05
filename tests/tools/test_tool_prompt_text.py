@@ -217,17 +217,53 @@ def test_refresh_overlays_injected_tools_without_changing_prefix(tmp_path, monke
 def test_tool_search_frame_override_keeps_live_listing(tmp_path, monkeypatch):
     from tools.prompt_text import apply_tool_text
     from tools.deferral import bridge_tool_schemas
+    from tools.tool_search_catalog import build_catalog_listing_with_form
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "prompt_overrides.yaml").write_text(safe_dump({"tool_descriptions": {"tool_search": {
-        "frame": {"intro": "有 {count} 個工具. ", "listed": "\n\n直接 `{describe}`。"},
+        "frame": {"intro": "有 {count} 個工具. ", "listed": "\n\n直接 `{describe}`。",
+                  "catalog_header": "擴充工具清單（`{describe}` 讀結構、`{call}` 呼叫）："},
         "params": {"limit": "每次幾條"}}}}))
-    schemas = apply_tool_text(bridge_tool_schemas(2, listing="- a: x\n- b: y"))
+    listing, form = build_catalog_listing_with_form([
+        {"function": {"name": "demo_a", "description": "First tool."}},
+        {"function": {"name": "demo_b", "description": "Second tool."}},
+    ])
+    schemas = apply_tool_text(bridge_tool_schemas(2, listing=listing, listing_form=form))
     fn = {s["function"]["name"]: s["function"] for s in schemas}["tool_search"]
     assert fn["description"].startswith("有 2 個工具. ")
     assert "直接 `tool_describe`。" in fn["description"]
-    assert fn["description"].endswith("- a: x\n- b: y")
+    assert "擴充工具清單（`tool_describe` 讀結構、`tool_call` 呼叫）：" in fn["description"]
+    assert "- demo_a: First tool." in fn["description"]
     assert fn["parameters"]["properties"]["limit"]["description"] == "每次幾條"
+
+
+def test_anyof_array_item_params_and_variants(tmp_path, monkeypatch):
+    from tools.prompt_text import apply_tool_text
+    from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "prompt_overrides.yaml").write_text(safe_dump({"tool_descriptions": {"skill_manage": {
+        "params": {"operations": {
+            "description": "操作清單",
+            "items": {
+                "params": {"file_path": "共用路徑說明", "old_string": "舊文字"},
+                "variants": {
+                    "create": {"params": {"content": "新建全文"}},
+                    "patch": {"params": {"content": "整份改寫"}},
+                },
+            },
+        }}}}}))
+    out = apply_tool_text([{"type": "function", "function": SKILL_MANAGE_SCHEMA}])[0]["function"]
+    ops = out["parameters"]["properties"]["operations"]
+    assert ops["description"] == "操作清單"
+    branches = ops["items"]["anyOf"]
+    create_b = next(b for b in branches if b["properties"]["action"]["enum"] == ["create"])
+    patch_str_b = next(b for b in branches if b["properties"]["action"]["enum"] == ["patch"] and "old_string" in b["properties"])
+    patch_full_b = next(b for b in branches if b["properties"]["action"]["enum"] == ["patch"] and "content" in b["properties"])
+    assert create_b["properties"]["content"]["description"] == "新建全文"
+    assert patch_str_b["properties"]["old_string"]["description"] == "舊文字"
+    assert patch_str_b["properties"]["file_path"]["description"] == "共用路徑說明"
+    assert patch_full_b["properties"]["content"]["description"] == "整份改寫"
 
 
 @pytest.mark.parametrize("replacement", ["Bounds {image_width}x{image_height}", ""])

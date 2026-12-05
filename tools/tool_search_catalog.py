@@ -295,8 +295,13 @@ def build_catalog_listing_with_form(
         # A one-tool group's "<label> tools (1):" heading says nothing its single line does not.
         return "\n".join(lines if len(tools) == 1 else [f"{label} tools ({len(tools)}):", *lines])
 
-    header = ("Deferred tool catalog (call schemas via "
-              f"`{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
+    from tools.prompt_text import _schema_text, tool_text
+    resolve = _schema_text.get()
+    hdr_key = f"tool_descriptions.{TOOL_SEARCH_NAME}.frame.catalog_header"
+    hdr_tpl = resolve(hdr_key) if resolve is not None else tool_text(hdr_key, None)
+    header = (hdr_tpl.format(search=TOOL_SEARCH_NAME, describe=TOOL_DESCRIBE_NAME, call=TOOL_CALL_NAME)
+              if hdr_tpl is not None else
+              f"Deferred tool catalog (call schemas via `{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
 
     def assemble_if_fits(modes: dict[str, str]) -> Optional[str]:
         # Headless one-tool lines go first, straight under the catalog header: placed between
