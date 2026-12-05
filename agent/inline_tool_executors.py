@@ -164,9 +164,9 @@ def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
         (
             ("query", "query", ""), ("role_filter", "role_filter"), ("limit", "limit"),
             ("session_id", "session_id"), ("around_message_id", "around_message_id"),
-            ("window", "window", 5), ("sort", "sort"), ("profile", "profile"),
+            ("window", "window"), ("sort", "sort"), ("profile", "profile"),
             ("detail", "detail", "adaptive"), ("after", "after"), ("before", "before"),
-            ("exclude_session_ids", "exclude_session_ids"),
+            ("exclude_session_ids", "exclude_session_ids"), ("tool_name", "tool_name"),
         ),
         db=session_db, persistence=getattr(agent, "persistence", None), current_session_id=agent.session_id,
     )
