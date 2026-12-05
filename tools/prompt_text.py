@@ -41,6 +41,16 @@ def _parameters(node, key, resolve):
     items = node.get("items")
     if isinstance(items, dict):
         _parameters(items, f"{key}.items", resolve)
+    for kw in ("anyOf", "oneOf"):
+        branches = node.get(kw)
+        for idx, branch in enumerate(branches if isinstance(branches, list) else ()):
+            if not isinstance(branch, dict):
+                continue
+            _parameters(branch, key, resolve)
+            action_enum = ((branch.get("properties") or {}).get("action") or {}).get("enum")
+            if isinstance(action_enum, list) and len(action_enum) == 1 and isinstance(action_enum[0], str):
+                _parameters(branch, f"{key}.variants.{action_enum[0]}", resolve)
+            _parameters(branch, f"{key}.variants.{idx}", resolve)
 
 
 def apply_tool_text(tools, resolve=None, *, vault_note=True):
