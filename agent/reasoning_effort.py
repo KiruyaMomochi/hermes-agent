@@ -100,7 +100,7 @@ GEMINI4_XHIGH_MODELS: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-4-neon")
 def gemini_top_thinking_level(model: Optional[str], reasoning_config: object, thinking_config: dict) -> dict:
     """``thinking_config`` with ``xhigh`` for the efforts above ``high`` on the models that take it (the shared
     Gemini 4 mapping stops at ``high``). The gemini and vertex profiles both apply it before shaping the wire."""
-    name = (model or "").strip().lower().removeprefix("google/")
+    name = (model or "").strip().lower().rsplit("/", 1)[-1]
     effort = str(reasoning_config.get("effort") or "").strip().lower() if isinstance(reasoning_config, dict) else ""
     above_high = effort in EFFORT_LADDER and EFFORT_LADDER.index(effort) >= EFFORT_LADDER.index("xhigh")
     if name.startswith(GEMINI4_XHIGH_MODELS) and above_high and thinking_config.get("thinkingLevel") == "high":

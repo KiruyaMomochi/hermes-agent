@@ -32,7 +32,7 @@ _USAGE_COUNT_KEYS = (
 
 def long_decode_max_output_tokens(model: str, reasoning_config: Any) -> Optional[int]:
     """Total output budget a Gemini 4 request gets for its reasoning effort, or None (per-request cap)."""
-    name = (model or "").strip().lower().removeprefix("google/")
+    name = (model or "").strip().lower().rsplit("/", 1)[-1]
     if not name.startswith("gemini-4") or not isinstance(reasoning_config, dict) or reasoning_config.get("enabled") is False:
         return None
     return _LONG_DECODE_BUDGETS.get(str(reasoning_config.get("effort") or "").strip().lower())

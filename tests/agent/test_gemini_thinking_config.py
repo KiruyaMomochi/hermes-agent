@@ -170,3 +170,26 @@ def test_unversioned_non_alias_gemini_ids_get_no_thinking_level():
     # Only a version >= 3 or a -latest alias earns a level; unknown ids keep the no-guess default.
     assert _build_gemini_thinking_config("gemini-exp-1206", {"effort": "high"}) == {"includeThoughts": True}
     assert _build_gemini_thinking_config("gemini-1.5-pro", {"effort": "high"}) == {"includeThoughts": True}
+
+
+def test_custom_provider_prefixed_gemini_models_preserve_wire_id_and_capability_checks():
+    from agent.gemini_model_family import (
+        gemini_requires_tool_call_ids,
+        gemini_sampling_deprecated,
+        gemini_uses_thinking_level,
+        gemini_version,
+    )
+    from agent.reasoning_effort import bare_gemini_model_id, gemini_thinking_config
+    from plugins.model_providers.google.long_decode import long_decode_max_output_tokens
+
+    model = "4router-gemini/gemini-4-neon"
+    assert bare_gemini_model_id(model) == model  # wire id keeps the custom provider prefix
+    assert gemini_version(model) == (4, 0)
+    assert gemini_requires_tool_call_ids(model) is True
+    assert gemini_uses_thinking_level(model) is True
+    assert gemini_sampling_deprecated(model) is True
+    assert gemini_thinking_config(model, {"enabled": True, "effort": "xhigh"}) == {
+        "includeThoughts": True,
+        "thinkingLevel": "xhigh",
+    }
+    assert long_decode_max_output_tokens(model, {"enabled": True, "effort": "xhigh"}) == 262_144
