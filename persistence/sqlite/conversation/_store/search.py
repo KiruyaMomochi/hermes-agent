@@ -575,7 +575,8 @@ def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by:
     return [dict(row) for row in holder._read_all(sql, params)]
 
 
-def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str]]:
+def _compile_like_boolean_query(query: str, column_sql: str = _LIKE_COALESCED_COLUMN_SQL,
+                                parameter_count: int = 3) -> tuple[str, list[Any], Optional[str]]:
     """Compile the supported FTS boolean subset into LIKE predicates: terms within an OR
     group are ANDed (FTS5's implicit conjunction) and ``NOT`` negates the next term."""
     groups: list[list[tuple[str, bool]]] = [[]]
@@ -605,12 +606,47 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
             continue
         clauses: list[str] = []
         for term, negated in group:
-            clauses.append(f"NOT {_LIKE_COALESCED_COLUMN_SQL}" if negated else _LIKE_COALESCED_COLUMN_SQL)
-            params.extend(_like_params(term))
+            clauses.append(f"NOT {column_sql}" if negated else column_sql)
+            params.extend(_like_params(term)[:1] * parameter_count)
             if snippet_term is None and not negated:
                 snippet_term = term
         compiled_groups.append(f"({' AND '.join(clauses)})")
     return " OR ".join(compiled_groups), params, snippet_term
+
+
+def _search_tool_messages(holder: StoreHolder, query: str, tool_names: list[str], *,
+                          limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
+    """Search each named call's arguments, not its sibling calls or assistant prose.
+
+    Canonical JSON/LIKE keeps paths, CJK and unindexed arguments searchable; relevance
+    is newest-first, just like the explicit tool-output route.
+    """
+    if not tool_names:
+        return []
+    query = query[:MAX_FTS5_QUERY_CHARS]
+    placeholders = ",".join("?" for _ in tool_names)
+    arguments = "COALESCE(json_extract(call.value, '$.function.arguments'), json_extract(call.value, '$.arguments'), '')"
+    name = "COALESCE(json_extract(call.value, '$.function.name'), json_extract(call.value, '$.name'))"
+    call_predicate, call_params, _ = _compile_like_boolean_query(
+        query, f"({arguments} LIKE ? ESCAPE '\\')", 1)
+    output_predicate, output_params, _ = _compile_like_boolean_query(
+        query, "(COALESCE(m.content, '') LIKE ? ESCAPE '\\')", 1)
+    if query.strip() and not call_predicate:
+        return []
+    call_match = f" AND ({call_predicate})" if call_predicate else ""
+    output_match = f" AND ({output_predicate})" if output_predicate else ""
+    where = [f"""((m.role = 'assistant' AND EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(m.tool_calls) THEN m.tool_calls ELSE '[]' END) call
+        WHERE {name} IN ({placeholders}){call_match}))
+        OR (m.role = 'tool' AND m.tool_name IN ({placeholders}){output_match}))"""]
+    params = [*tool_names, *call_params, *tool_names, *output_params]
+    _search_filter_clauses(where, params, **filters)
+    order = "ASC" if sort == "oldest" else "DESC"
+    sql = _search_select_sql(
+        "substr(CASE WHEN m.role = 'assistant' THEN m.tool_calls ELSE m.content END, 1, 300) AS snippet",
+        "messages m", where, f"ORDER BY m.timestamp {order}, m.id {order}", "LIMIT ? OFFSET ?")
+    with holder._read_ctx() as conn:
+        return [dict(row) for row in conn.execute(sql, [*params, limit, offset]).fetchall()]
 
 
 def _search_messages_like_fallback(
@@ -686,7 +722,7 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, tool_names: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """:meth:`_search_messages_impl` plus one log line per slow search with the routing
     path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
@@ -700,7 +736,7 @@ def search_messages(
                 query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
                 limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
                 after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-                compacted_in_session=compacted_in_session)
+                compacted_in_session=compacted_in_session, tool_names=tool_names)
         return rows
     finally:
         # The slow-search line times the search itself; the wait for admission is reported beside it, so a fast
@@ -748,7 +784,7 @@ def _search_messages_impl(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: Optional[str] = None,
+    compacted_in_session: Optional[str] = None, tool_names: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -759,6 +795,12 @@ def _search_messages_impl(
     trigram, LIKE fallback, unindexed-gap supplement); so does ``session_ids`` (search
     inside those sessions only)."""
     result_fields = _search_message_fields(fields)
+    if tool_names is not None:
+        filters = dict(include_inactive=include_inactive, source_filter=source_filter,
+                       exclude_sources=exclude_sources, role_filter=role_filter, after_ts=after_ts,
+                       before_ts=before_ts, session_ids=session_ids, compacted_in_session=compacted_in_session)
+        return _finalize_search_matches(holder, _search_tool_messages(
+            holder, query, tool_names, limit=limit, offset=offset, sort=sort, **filters), result_fields)
     if not query or not query.strip():
         return []
     query = _sanitize_fts5_query(query)

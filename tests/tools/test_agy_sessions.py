@@ -240,3 +240,19 @@ def test_registry_dispatch_and_transcript_cache_are_read_only(agy, store, monkey
     monkeypatch.setenv("HERMES_AGY_DIRS", "")
     result = json.loads(entry.handler({"query": "Hitohira"}, db=store))
     assert all(r["source"] != "agy" for r in result["results"])
+
+
+@pytest.mark.parametrize("window", [0, 1, 2])
+def test_search_windows_and_tool_filter(agy, store, window):
+    write_steps(agy, "windows", [step(i, "target" if i == 3 else "padding") for i in range(7)])
+    expected = list(range(3-window, 4+window))
+    result = json.loads(session_search(query="target", persistence=store, window=window))
+    entry = next(r for r in result["results"] if r["source"] == "agy")
+    assert [m["id"] for m in entry["messages"]] == expected
+    result = json.loads(session_search(query="target", session_id="agy:windows", window=window))
+    assert [m["id"] for m in result["results"][0]["messages"]] == expected
+    result = json.loads(session_search(session_id="agy:windows", around_message_id=3, window=window))
+    assert [m["id"] for m in result["messages"]] == expected
+    # Dialogue mentioning a tool is not evidence of a structured invocation.
+    assert json.loads(session_search(query="target", tool_name="terminal", persistence=store))["count"] == 0
+    assert json.loads(session_search(tool_name="terminal", session_id="agy:windows"))["count"] == 0
