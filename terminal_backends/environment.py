@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -457,13 +457,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
-    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+    def _foreground_media_drop(self) -> str:
+        """Local foreground media sink; other backends have no host image paths."""
+        return ""
+
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False, media_drop: str = "") -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         own, *seed_paths = self._shell_state_paths()
         seeds = [self._quote_shell_path(p) for p in seed_paths]
         return _wrap_command_script(
             command,
+            media_drop=media_drop,
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
             persist_env=self._persist_env,
@@ -732,7 +737,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             exec_command = self._embed_stdin_heredoc(exec_command, effective_stdin)
             effective_stdin = None
 
-        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback)
+        media_drop = self._foreground_media_drop() if bounded_capture else ""
+        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback, media_drop=media_drop)
 
         # Login shell if the snapshot failed (so the user's profile still
         # loads), unless login itself is broken — then non-login is the only path.
@@ -766,7 +772,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 # The fallback line leads the stream; pulled out before capture so truncation can't cut it.
                 output = _new_output_collector(
                     spawned, bounded_capture, control_marker=self._cwd_fallback_marker if allow_cwd_fallback else "",
-                    trailing_markers=(self._pipe_marker, self._cwd_marker), watch=_SUDO_WATCH)
+                    trailing_markers=(self._pipe_marker, self._cwd_marker), watch=_SUDO_WATCH, media=bool(media_drop))
                 output_holder.append(output)
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
@@ -822,6 +828,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             result["environment_recreated"] = True
         if cwd_fallback:
             result["cwd_fallback"] = cwd_fallback
+        if media_drop:
+            result["hitomi_drop"] = media_drop
+            with suppress(OSError):
+                Path(media_drop).rmdir()
         return result
 
     def _kill_spawned_tree(self, spawned) -> None:

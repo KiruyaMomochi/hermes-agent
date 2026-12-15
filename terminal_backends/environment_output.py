@@ -19,6 +19,7 @@ from typing import IO, Callable, Protocol
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 from hermes_constants import get_hermes_home
 from terminal_backends.fd_wait import open_fd_waiter
+from terminal_backends.media import StreamingMediaEater
 from tools.results import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import unlink_files_older_than
@@ -52,7 +53,8 @@ class _BoundedOutputCollector:
 
     def __init__(self, max_chars: int, spill_path: Path | None = None, control_marker: str = "",
                  scrubber: ExactValueStreamScrubber | None = None, trailing_markers: tuple[str, ...] = (),
-                 watch: RawTextWatch | None = None):
+                 watch: RawTextWatch | None = None, media: bool = False):
+        self.media = StreamingMediaEater() if media else None
         self.max_chars = max(1, int(max_chars))
         # The window and ``render`` cut raw text; a cut through a registered secret would leave a
         # fragment the result-time exact scrub no longer matches, so values are masked on the way in.
@@ -266,6 +268,10 @@ class _BoundedOutputCollector:
         return segments
 
     def _store_locked(self, text: str) -> None:
+        # Control trailers have already been separated: even an unfinished OSC must not eat cwd/status.
+        self._store_text_locked(self.media.feed(text) if self.media else text)
+
+    def _store_text_locked(self, text: str) -> None:
         if not text:
             return
         text_len = len(text)
@@ -315,6 +321,8 @@ class _BoundedOutputCollector:
                     self._watch_raw("", final=True)
                 self._release_trail()
                 self._store_locked(self._scrubber.flush())
+            if final and self.media:
+                self._store_text_locked(self.media.finish())
             if len(suffix) >= self.max_chars:
                 if final:
                     self._settle_seen(0, self._total_chars + 1)
@@ -352,7 +360,8 @@ class _BoundedOutputCollector:
 
 
 def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "", *,
-                          trailing_markers: tuple[str, ...] = (), watch: RawTextWatch | None = None) -> _BoundedOutputCollector:
+                          trailing_markers: tuple[str, ...] = (), watch: RawTextWatch | None = None,
+                          media: bool = False) -> _BoundedOutputCollector:
     """Build the collector for one ``_wait_for_process`` call. ``bounded_capture`` (foreground
     terminal path only) caps retention at ``tool_output.max_bytes`` and tees overflow to a
     spill file under ``$HERMES_HOME/cache/terminal-output`` (created only on actual overflow;
@@ -371,7 +380,8 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     from tools.context import host_feature_enabled
     if not host_feature_enabled("tool_host_artifacts"):  # a hosted agent's output is never teed here
         return _BoundedOutputCollector(capture_limit, control_marker=control_marker, scrubber=scrubber,
-                                       trailing_markers=trailing_markers, watch=watch)
+                                       trailing_markers=trailing_markers, watch=watch,
+                                       media=media)
     try:
         spill_dir = get_hermes_home() / "cache" / "terminal-output"
         spill_path = spill_dir / f"out-{int(time.time())}-{os.getpid()}-{id(proc) & 0xffff:x}.log"
@@ -379,12 +389,15 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     except Exception:
         spill_path = None
     return _BoundedOutputCollector(capture_limit, spill_path=spill_path, control_marker=control_marker,
-                                   scrubber=scrubber, trailing_markers=trailing_markers, watch=watch)
+                                   scrubber=scrubber, trailing_markers=trailing_markers, watch=watch,
+                                   media=media)
 
 
 def _finalize_wait_result(collector: _BoundedOutputCollector, rendered: str, returncode: int | None) -> dict:
     """Assemble a wait result, attaching spill metadata when overflow occurred."""
     result = {"output": rendered, "returncode": returncode}
+    if collector.media:
+        result["hitomi_names"] = sorted(collector.media.drops)
     if collector.seen:
         result["raw_signals"] = sorted(collector.seen)
     if collector.control_lines:

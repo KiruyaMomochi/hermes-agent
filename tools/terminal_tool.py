@@ -1110,6 +1110,8 @@ from tools.terminal_tool_guards import (
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
+from tools.terminal_media import capture_terminal_images
+from tools.mcp.schema import _mcp_result_with_native_images
 
 
 def _resolve_notification_flag_conflict(*, notify_on_complete: bool, watch_patterns, background: bool) -> tuple:
@@ -1875,7 +1877,7 @@ TERMINAL_SCHEMA = {
 }
 
 
-def _handle_terminal(args, **kw):
+def _handle_terminal_text(args, **kw):
     from agent.terminal_approval_batch import validate_prepared_terminal
     validate_prepared_terminal(args)
     # Models sometimes send execute_code's ``code`` here; name the stray
@@ -1950,6 +1952,12 @@ def _handle_terminal(args, **kw):
         heartbeat=heartbeat,
         persist_on_release=persist_on_release,
     )
+
+
+def _handle_terminal(args, **kw):
+    with capture_terminal_images() as paths:
+        text = _handle_terminal_text(args, **kw)
+    return _mcp_result_with_native_images(text, paths)
 
 
 def _terminal_deadline_floor(args: dict) -> float | None:

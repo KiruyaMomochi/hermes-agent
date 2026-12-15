@@ -12,6 +12,7 @@ import signal
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
+from tools.terminal_media import render_terminal_media
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -259,6 +260,8 @@ def finalize_foreground_result(
     # redact_terminal_output runs the ENV pass (code_file=False) to mask opaque tokens with no vendor
     # prefix. Real prefixes, auth headers, JWTs, private keys are masked in both modes. See issue #43025.
     output = redact_terminal_output(output.strip(), command) if output else ""
+
+    output = render_terminal_media(output, result)
 
     exit_note = _interpret_exit_code(command, returncode)
     failure_hint = _failure_hint(command, returncode, output, exit_note)
