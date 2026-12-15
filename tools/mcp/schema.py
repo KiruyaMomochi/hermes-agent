@@ -644,7 +644,7 @@ def _mcp_result_with_native_images(text: str, image_paths: list[str]) -> Any:
     try:
         import contextvars
         from tools.vision_tools import _should_use_native_vision_fast_path, _vision_cpu_executor
-        from tools.vision_tools_history_budget import repeat_refusal
+        from tools.vision_tools_history_budget import image_key, repeat_refusal
         if not _should_use_native_vision_fast_path():
             return text
     except Exception:
@@ -664,7 +664,7 @@ def _mcp_result_with_native_images(text: str, image_paths: list[str]) -> Any:
             if not ready:
                 continue
             part, note = ready
-            if repeat_refusal(part["image_url"]["url"]):
+            if repeat_refusal(image_key(part["image_url"]["url"])):
                 notes += f"\n- MEDIA:{path}: not attached; this image is already in context (vision.max_calls_per_image)."
                 continue
             attached.append(part)

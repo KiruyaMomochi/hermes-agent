@@ -40,6 +40,8 @@ from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
 from tools.vision_tools_history_budget import (
+    content_digest as _content_digest,
+    image_key as _image_key,
     native_turn_duplicate as _native_turn_duplicate,
     record_embed as _record_embed,
     release_embed as _release_embed,
@@ -486,6 +488,16 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     def _record_scale(w: int, h: int) -> None:
         if scale_out is not None and (w, h) != orig_dims:
             scale_out.update(orig_width=orig_dims[0], orig_height=orig_dims[1], new_width=w, new_height=h)
+
+    # Fit proportionally right onto `max_dimension` first (e.g. 1080x2404 -> 704x1568 or 1920x1080 -> 1568x882)
+    # instead of brutally halving 0.5x down to 540x1202 / 960x540 when only the pixel-edge cap was tripped.
+    if max_dimension is not None and max(img.width, img.height) > max_dimension:
+        fit_ratio = max_dimension / float(max(img.width, img.height))
+        fit_w = max(round(img.width * fit_ratio), 64)
+        fit_h = max(round(img.height * fit_ratio), 64)
+        img = img.resize((fit_w, fit_h), Image.LANCZOS)
+        prev_dims = (fit_w, fit_h)
+
     for attempt in range(5):
         if attempt > 0:
             # Halve, then re-derive from whichever axis hit the 64px floor so both shrink equally.
@@ -647,22 +659,30 @@ class _PreparedImage(NamedTuple):
     crop_offset: dict
 
 
-async def _prepare_image(
-    image_url: str, task_id: Optional[str], region: Optional[list], *, validate_decode: bool,
-) -> _PreparedImage:
-    """Resolve → materialize → normalize → (validate) → (crop). Raises ``_ImagePrepError``.
-    Unsupported formats (SVG, BMP) become PNG BEFORE encoding — an unsupported media_type baked
-    into immutable history would 400 on every resume. The crop runs BEFORE any downscale so the
-    region keeps the full resolution budget. On error no temp file is left."""
+async def _resolve_image(image_url: str, task_id: Optional[str]):
+    """``resolve_image_source`` behind the hosted gate; raises ``_ImagePrepError``."""
     from tools.image_source import ImageResolutionError, ResolveContext, resolve_image_source
     from tools.context import host_feature_enabled
     if not host_feature_enabled("media_processing"):
         # Hosted: decoding, conversion and the temp file would all happen on this host.
         raise _ImagePrepError("Image processing is not available to a hosted agent.")
     try:
-        resolved = await resolve_image_source(image_url, ResolveContext(task_id=task_id))
+        return await resolve_image_source(image_url, ResolveContext(task_id=task_id))
     except ImageResolutionError as exc:
         raise _ImageSourceError(str(exc)) from exc
+
+
+async def _prepare_image(
+    image_url: str, task_id: Optional[str], region: Optional[list], *, validate_decode: bool,
+    resolved=None,
+) -> _PreparedImage:
+    """Resolve → materialize → normalize → (validate) → (crop). Raises ``_ImagePrepError``.
+    Unsupported formats (SVG, BMP) become PNG BEFORE encoding — an unsupported media_type baked
+    into immutable history would 400 on every resume. The crop runs BEFORE any downscale so the
+    region keeps the full resolution budget. On error no temp file is left. A caller that already
+    resolved the source passes ``resolved`` so the bytes are read once."""
+    if resolved is None:
+        resolved = await _resolve_image(image_url, task_id)
     temp_dir = _secure_cache_dir("cache/vision", "temp_vision_images")
     path = temp_dir / f"temp_image_{uuid.uuid4()}.img"
     await asyncio.to_thread(_write_private_bytes, path, resolved.data)
@@ -718,19 +738,27 @@ async def _vision_analyze_native(
     already_native = _native_turn_duplicate(image_url, region)
     if already_native is not None:
         return already_native
+    from tools.context import is_interrupted
+    if is_interrupted():
+        return tool_error("Interrupted", success=False)
+    try:
+        resolved = await _resolve_image(image_url, task_id)
+    except _ImagePrepError as exc:
+        return tool_error(str(exc), success=False)
+    # The repeat cap counts these exact bytes: reservation, release and record share one key, so
+    # a file rewritten mid-call cannot move the slot to another image.
+    image_key = _image_key(image_url, await asyncio.to_thread(_content_digest, resolved.data))
     # A cap > 0 RESERVES the slot here (atomic check-and-count); released below if no embed happens.
-    refusal = _repeat_refusal(image_url)
+    refusal = _repeat_refusal(image_key)
     if refusal is not None:
         return refusal
     reserved = _resolve_repeat_cap() > 0
     prepared: Optional[_PreparedImage] = None
     embedded = False
     try:
-        from tools.context import is_interrupted
-        if is_interrupted():
-            return tool_error("Interrupted", success=False)
         try:
-            prepared = await _prepare_image(image_url, task_id, region, validate_decode=True)
+            prepared = await _prepare_image(image_url, task_id, region, validate_decode=True,
+                                            resolved=resolved)
         except _ImagePrepError as exc:
             return tool_error(str(exc), success=False)
         image_data_url = await _run_encode_on_cpu_executor(
@@ -753,7 +781,7 @@ async def _vision_analyze_native(
                 return tool_error(_too_large_message(image_data_url), success=False)
         embedded = True
         if not reserved:
-            _record_embed(image_url)
+            _record_embed(image_key)
         return _build_native_vision_tool_result(
             image_url=image_url, question=question, image_data_url=image_data_url,
             image_size_bytes=prepared.size_bytes,
@@ -763,7 +791,7 @@ async def _vision_analyze_native(
         return tool_error(f"Native vision failed: {exc}", success=False)
     finally:
         if reserved and not embedded:
-            _release_embed(image_url)
+            _release_embed(image_key)
         # Only delete temp files we created — never user-provided paths.
         if prepared is not None:
             _unlink_quietly(prepared.path)

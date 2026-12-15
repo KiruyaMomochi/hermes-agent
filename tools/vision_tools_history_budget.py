@@ -72,10 +72,21 @@ def resolve_repeat_cap() -> int:
     return _SUBAGENT_REPEAT_CAP if is_delegated_child_process_context() else 0
 
 
-def _image_key(image_url: str) -> str:
-    """Stable identity for an image source: local paths resolve (symlinks, ``~``, ``file://``),
-    URLs drop their fragment, data URLs hash. Region crops are NOT part of the key — the incident
-    loop alternated full loads and crops of the same files, and both re-embed the image."""
+def content_digest(data: bytes) -> str:
+    """Short sha256 of an image's bytes, for :func:`image_key`."""
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def image_key(image_url: str, digest: Optional[str] = None) -> str:
+    """Identity of an image for the repeat cap. ``digest`` (:func:`content_digest` of the bytes
+    ``resolve_image_source`` returned) keys the image by content: a screenshot loop overwrites
+    one path with new pixels each step (a new image), while a copy of the same bytes under
+    another name is not. Without it: data URLs hash, URLs drop their fragment, local paths
+    resolve — the source identity :func:`native_turn_duplicate` matches attachment handles by.
+    Region crops are NOT part of the key — the incident loop alternated full loads and crops of
+    the same files, and both re-embed the image."""
+    if digest:
+        return "sha256:" + digest
     if image_url.startswith("data:"):
         return "data:" + hashlib.sha256(image_url.encode("utf-8", "ignore")).hexdigest()[:32]
     stripped = image_url.split("#", 1)[0].removeprefix("file://")
@@ -84,24 +95,24 @@ def _image_key(image_url: str) -> str:
     return "file:" + str(Path(os.path.expanduser(stripped)).resolve())
 
 
-def _count_key(image_url: str) -> tuple[str, str]:
+def _count_key(key: str) -> tuple[str, str]:
     from gateway.session_context import get_session_env
-    return get_session_env("HERMES_SESSION_ID", ""), _image_key(image_url)
+    return get_session_env("HERMES_SESSION_ID", ""), key
 
 
-def repeat_refusal(image_url: str) -> Optional[str]:
-    """Reserve one native embed of ``image_url`` for the current session; tool-error JSON when the
+def repeat_refusal(key: str) -> Optional[str]:
+    """Reserve one native embed of the image :func:`image_key` names for the current session; tool-error JSON when the
     per-session cap is already spent, else ``None``. Check and count are ONE lock section: a
     parallel tool batch on the same image (the incident's 4 concurrent calls) must not all pass a
     check taken before any of them recorded. Callers ``release_embed`` when the embed then fails."""
     cap = resolve_repeat_cap()
     if cap <= 0:
         return None
-    key = _count_key(image_url)
+    counted = _count_key(key)
     with _repeat_lock:
-        count = _repeat_counts.get(key, 0)
+        count = _repeat_counts.get(counted, 0)
         if count < cap:
-            _record_embed_locked(key)
+            _record_embed_locked(counted)
             return None
     return tool_error(
         f"vision_analyze refused: this image has already been loaded into context {count} time(s) "
@@ -119,22 +130,22 @@ def _record_embed_locked(key: tuple[str, str]) -> None:
         _repeat_counts.pop(next(iter(_repeat_counts)))
 
 
-def record_embed(image_url: str) -> None:
-    """Count one successful native embed of ``image_url`` for the current session (uncapped
+def record_embed(key: str) -> None:
+    """Count one successful native embed of the image ``key`` names for the current session (uncapped
     sessions only — capped ones are counted by the reservation in :func:`repeat_refusal`)."""
     with _repeat_lock:
-        _record_embed_locked(_count_key(image_url))
+        _record_embed_locked(_count_key(key))
 
 
-def release_embed(image_url: str) -> None:
+def release_embed(key: str) -> None:
     """Give back a slot reserved by :func:`repeat_refusal` when the embed did not happen."""
-    key = _count_key(image_url)
+    counted = _count_key(key)
     with _repeat_lock:
-        count = _repeat_counts.get(key, 0)
+        count = _repeat_counts.get(counted, 0)
         if count > 1:
-            _repeat_counts[key] = count - 1
+            _repeat_counts[counted] = count - 1
         else:
-            _repeat_counts.pop(key, None)
+            _repeat_counts.pop(counted, None)
 
 
 # Images already riding the ACTIVE user turn as native content parts (#76411). Every surface that
@@ -156,7 +167,7 @@ def _native_turn_keys(user_message: Any) -> frozenset[str]:
         row = {"role": "user", "content": user_message}
         shorten_attachment_notes([row])
         handles.update(ref.strip() for _, _, ref in native_image_handles(row["content"]))
-    return frozenset(_image_key(ref) for ref in handles if ref)
+    return frozenset(image_key(ref) for ref in handles if ref)
 
 
 @contextlib.contextmanager
@@ -173,7 +184,7 @@ def native_turn_duplicate(image_url: str, region: Optional[list]) -> Optional[st
     """Text tool result when ``image_url`` already rides the active user turn natively, else
     ``None``. A native re-embed would put the identical pixels into the same request twice
     (the Telegram case in #76411); a ``region`` crop still embeds because it returns new detail."""
-    if region is not None or _image_key(image_url) not in _native_turn_images.get():
+    if region is not None or image_key(image_url) not in _native_turn_images.get():
         return None
     return json.dumps({
         "success": True,
