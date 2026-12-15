@@ -485,6 +485,16 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     def _record_scale(w: int, h: int) -> None:
         if scale_out is not None and (w, h) != orig_dims:
             scale_out.update(orig_width=orig_dims[0], orig_height=orig_dims[1], new_width=w, new_height=h)
+
+    # Fit proportionally right onto `max_dimension` first (e.g. 1080x2404 -> 704x1568 or 1920x1080 -> 1568x882)
+    # instead of brutally halving 0.5x down to 540x1202 / 960x540 when only the pixel-edge cap was tripped.
+    if max_dimension is not None and max(img.width, img.height) > max_dimension:
+        fit_ratio = max_dimension / float(max(img.width, img.height))
+        fit_w = max(round(img.width * fit_ratio), 64)
+        fit_h = max(round(img.height * fit_ratio), 64)
+        img = img.resize((fit_w, fit_h), Image.LANCZOS)
+        prev_dims = (fit_w, fit_h)
+
     for attempt in range(5):
         if attempt > 0:
             # Halve, then re-derive from whichever axis hit the 64px floor so both shrink equally.
