@@ -249,7 +249,7 @@ def _export_dump_excluding_session_vars(
         # AI_AGENT / HERMES_AGENT are per-command attribution markers re-exported
         # by every wrapper with ${VAR:-default} semantics; persisting them would
         # let the FIRST command's value override a later outer-harness value.
-        "AI_AGENT HERMES_AGENT "
+        "AI_AGENT HERMES_AGENT ${!HITOMI_*} "
         # Scope markers stamped onto a delegate_task child's / cron run's subprocess
         # env; a snapshot taken inside that window would re-assert them on every
         # later ``source`` and fence the PARENT session's kanban CLI (#90782).
@@ -318,7 +318,7 @@ def _wrap_command_script(
     passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str,
     pipe_marker: str = "", persist_env: bool = True, seed_snaps: Iterable[str] = (),
     cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
-    secret_gen: str = "", secret_src: str = "", secret_restore: str = "",
+    secret_gen: str = "", secret_src: str = "", secret_restore: str = "", media_drop: str = "",
     declared_keys: tuple[Iterable[str], Iterable[str]] | None = None) -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
     ``persist_env=False`` skips the re-dump, so every command starts from the login-time
@@ -356,6 +356,9 @@ def _wrap_command_script(
     elif snapshot_ready:
         parts.append(f"source {quoted_snap} >/dev/null 2>&1 || true")
     parts += restore
+    if media_drop:
+        parts += [f"export HITOMI_DROP={shlex.quote(media_drop)}",
+                  'export HITOMI_PIPE="$(stat -L -c %d:%i /proc/$$/fd/1 2>/dev/null)"']
     run = _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'"
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',
