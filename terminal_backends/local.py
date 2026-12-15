@@ -28,6 +28,7 @@ from hermes_constants import get_hermes_home_override, get_process_hermes_home
 from hermes_constants_scratch import subtree_touched_since, written_since
 from terminal_backends.environment import BaseEnvironment, _SHELL_ENV_NAME_RE
 from terminal_backends.environment_output import _pipe_stdin
+from terminal_backends.media import new_drop_path
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, release_process_groups
 from gateway import systemd_scope
@@ -1628,6 +1629,11 @@ class LocalEnvironment(BaseEnvironment):
 
     def _launch_prefix(self, launch: HostLaunch) -> tuple[str, ...]:
         return ()
+
+    def _foreground_media_drop(self) -> str:
+        # A sandboxed subclass (``SandboxedShell``) runs commands outside the host filesystem,
+        # where a host drop path would name nothing the command can write.
+        return str(new_drop_path()) if self.uses_host_filesystem else ""
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
