@@ -24,8 +24,8 @@ MEMORY_CONTEXT_HEADER = (
 )
 
 try:
-    from agent.prompt_builder import _load_prompt_overrides
-    _memory_overrides = _load_prompt_overrides()
+    # The same import-time snapshot the prompt_builder sweep applied (no second read of the file).
+    from agent.prompt_builder import _PROMPT_OVERRIDES as _memory_overrides
     if "MEMORY_CONTEXT_HEADER" in _memory_overrides:
         _memory_header_override = _memory_overrides["MEMORY_CONTEXT_HEADER"]
         MEMORY_CONTEXT_HEADER = str(_memory_header_override) if _memory_header_override is not None else ""

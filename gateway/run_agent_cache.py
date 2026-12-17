@@ -821,6 +821,11 @@ class GatewayAgentCacheMixin:
             home_display = str(display_hermes_home())
         except Exception:
             home_display = ""
+        # The wording templates (prompt_overrides.yaml, read at import) are rendered inputs too:
+        # after a YAML change + restart, a human turn re-renders instead of replaying the old pin.
+        from agent import prompt_builder as _pb
+        wording = tuple(sorted((k, v) for k, v in vars(_pb).items()
+                               if k.startswith("SESSION_CONTEXT_") and isinstance(v, str)))
         key_tuple = (
             src.platform.value if src.platform else "",
             _s(src.chat_id), _s(src.thread_id), _s(src.chat_type), _s(src.chat_name), _s(src.chat_topic),
@@ -831,7 +836,7 @@ class GatewayAgentCacheMixin:
                 (p.value, _s(getattr(hc, "name", "")), _s(getattr(hc, "chat_id", "")))
                 for p, hc in context.home_channels.items()
             ),
-            bool(redact_pii), home_display,
+            bool(redact_pii), home_display, wording,
         )
         return hashlib.sha256(repr(key_tuple).encode("utf-8")).hexdigest()
 

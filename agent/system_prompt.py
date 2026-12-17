@@ -155,7 +155,7 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     if end < 0:
         return ()
     after_end = end + len(PLUGIN_SECTIONS_END)
-    if not prompt[after_end:].startswith("\n\nConversation started:"):
+    if not _is_core_tail(prompt, after_end):
         return ()
     framed = prompt[start:after_end]
     restored = []
@@ -167,6 +167,44 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
         restored.append(RenderedPluginSystemPromptSection(id=match.group("id"), content=content,
                                                           position="after_memory", plugin="persisted-prompt"))
     return tuple(restored) if format_system_prompt_sections(restored) == framed else ()
+
+
+def _template_pattern(name: str) -> str:
+    """Regex alternation matching what ``render_prompt_template(name, ...)`` can produce, for the
+    configured and the built-in template (the prompt may predate the current overrides).  Fields
+    match any single-line text; edge whitespace is optional because ``_join_tier`` strips parts."""
+    import string
+    variants = []
+    for template in {str(getattr(_pb, name, "") or ""), _pb._PROMPT_TAIL_DEFAULTS[name]}:
+        if not template.strip():
+            continue
+        try:
+            pieces = list(string.Formatter().parse(template.strip()))
+        except ValueError:
+            continue  # renders as the built-in, which is in the set already
+        variants.append("".join(re.escape(literal) + (r"[^\n]*?" if field is not None else "")
+                                for literal, field, _spec, _conv in pieces))
+    return r"[ \t]*(?:" + "|".join(variants) + r")[ \t]*" if variants else r"(?!)"
+
+
+def _is_core_tail(prompt: str, offset: int) -> bool:
+    """True when ``prompt[offset:]`` up to the runtime block holds only the core blocks
+    ``build_system_prompt_parts`` places after the plugin container: the profile line and the
+    timestamp/identity trailer, each optional (cleared templates, empty trailer values).  A frame
+    quoted in earlier prose is followed by other paragraphs and fails the full match."""
+    from agent.surface_switch import split_runtime_boundary
+    identity = split_runtime_boundary(prompt)[0]
+    if offset > len(identity):
+        return False
+    profile = "(?:" + _template_pattern("ACTIVE_PROFILE_DEFAULT_TEMPLATE") + "|" + \
+        _template_pattern("ACTIVE_PROFILE_NAMED_TEMPLATE") + ")"
+    started, today = _template_pattern("CONVERSATION_STARTED_TEMPLATE"), _template_pattern("TODAY_DATE_TEMPLATE")
+    stamp = f"(?:{started}(?:\\n{today})?|{today}|{_template_pattern('TIMEZONE_ONLY_TEMPLATE')})"
+    labels = "|".join(re.escape(label) for canonical in ("Session ID", "Model", "Provider", "Platform")
+                      for label in _pb.prompt_label_variants(canonical))
+    label_line = rf"(?:{labels}):[^\n]*"
+    trailer = rf"(?:{stamp}(?:\n{label_line})*|{label_line}(?:\n{label_line})*)"
+    return re.fullmatch(rf"(?:\n\n{profile})?(?:\n\n{trailer})?", identity[offset:]) is not None
 
 
 def restore_plugin_prompt_sections(agent: Any, prompt: str) -> None:
@@ -433,32 +471,15 @@ def _active_profile_line(agent: Any) -> str:
         # ROOT (get_hermes_home() on a bound profile session is the PROFILE dir).
         # Without one, keep the ambient (patchable) resolution byte-identical.
         _root_str = str(get_default_hermes_root() if _agent_home_path is not None else get_hermes_home())
-        return (
-            "Active Hermes profile: default. Other profiles (if any) live "
-            "under " + _root_str + "/profiles/<name>/. Each profile has its own "
-            "skills/, plugins/, cron/, and memories/ that affect a different "
-            "session than this one. Do not modify another profile's "
-            "skills/plugins/cron/memories unless the user explicitly directs "
-            "you to."
-        )
-    # A non-default name is only returned when the resolved home is ALREADY
-    # <root>/profiles/<name>, so the profile home is the session home itself.
-    profile_home = str(_agent_home_path) if _agent_home_path is not None else str(get_hermes_home())
+        return _pb.render_prompt_template("ACTIVE_PROFILE_DEFAULT_TEMPLATE", root=_root_str)
     # A non-default name is only ever returned when the resolved home is ALREADY <root>/profiles/<name> —
     # that is exactly how both _profile_name_for_home() and _resolve_active_profile_name() derive it. So the
     # profile home is the session home itself; appending /profiles/<name> again doubled it (#72894). The
     # default profile's data sits at the ROOT (get_default_hermes_root()), which in ambient profile mode is
     # NOT get_hermes_home().
-    default_root = get_default_hermes_root()
-    return (
-        f"Active Hermes profile: {active_profile}. This session reads "
-        f"and writes {profile_home}/. The default "
-        f"profile's data lives at {default_root}/skills/, {default_root}/plugins/, "
-        f"{default_root}/cron/, {default_root}/memories/ — those belong to a "
-        f"different session run from a different shell. Do NOT modify "
-        f"another profile's skills/plugins/cron/memories unless the user "
-        f"explicitly directs you to."
-    )
+    profile_home = str(_agent_home_path) if _agent_home_path is not None else str(get_hermes_home())
+    return _pb.render_prompt_template("ACTIVE_PROFILE_NAMED_TEMPLATE", profile=active_profile,
+                                      profile_home=profile_home, default_root=str(get_default_hermes_root()))
 
 
 def _default_platform_hint(platform_key: str, tool_names: Any = ()) -> str:
@@ -559,9 +580,12 @@ def _timestamp_line(agent: Any) -> str:
     from hermes_time import get_timezone as _hermes_tz, now as _hermes_now, safe_strftime
     now = _hermes_now()
     _bits = _zone_bits(now, _hermes_tz())
-    _zone_suffix = f" ({', '.join(_bits)})" if _bits else ""
+    _timezone = ", ".join(_bits)
+    _zone_suffix = f" ({_timezone})" if _bits else ""
     _start = _session_start_like(agent, now)
-    timestamp_line = f"Conversation started: {safe_strftime(_start, '%A, %B %d, %Y')}{_zone_suffix}"
+    timestamp_line = _pb.render_prompt_template(
+        "CONVERSATION_STARTED_TEMPLATE", date=safe_strftime(_start, '%A, %B %d, %Y'), start=_start,
+        zone=_zone_suffix, timezone=_timezone)
     # Second line (maintainer design, salvaging #96224's anchor): long-lived sessions — Bot Mode
     # forever-chats, messenger channels people never close — span many days and many compactions. A lone
     # birth date leads the model to believe it is still living in that old day. The prompt is rebuilt at
@@ -570,13 +594,16 @@ def _timestamp_line(agent: Any) -> str:
     # line costs no extra cache churn. Same-day sessions skip the second line entirely — nothing to correct,
     # and the single-line shape stays byte-identical for the day (prefix-cache safe).
     if now.strftime("%Y%m%d") != _start.strftime("%Y%m%d"):
-        timestamp_line += (f"\nToday's date (as of the last context rebuild): {safe_strftime(now, '%A, %B %d, %Y')} "
-                           "— trust this over the start date for what day it is now; query tools for exact time.")
+        today_line = _pb.render_prompt_template("TODAY_DATE_TEMPLATE", date=safe_strftime(now, '%A, %B %d, %Y'), now=now)
+        timestamp_line = "\n".join(line for line in (timestamp_line, today_line) if line)
     if getattr(agent, "_bot_chat_timeless_prompt", False):
-        timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
+        timestamp_line = _pb.render_prompt_template("TIMEZONE_ONLY_TEMPLATE", timezone=_timezone) if _bits else ""
+    # The trailer labels are read back by agent/surface_switch.identity_line_value (model/provider/session
+    # drift, surface switches); keep them in this same paragraph.
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
                ("Provider", agent.provider), ("Platform", agent.platform))
-    return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
+    return "\n".join([timestamp_line] * bool(timestamp_line) + [
+        f"{_pb.prompt_label(label)}: {value}" for label, value in trailer if value])
 
 
 def _memory_parts(agent: Any) -> list[str]:
@@ -868,9 +895,12 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
     # host examples cannot shadow it during persisted-prompt validation.
     if environment_hints:
-        # Embedder hints are prose too; reserve the delimiter for the renderer.
-        environment_hints = environment_hints.replace(_pb.RUNTIME_ENVIRONMENT_HEADING, "> " + _pb.RUNTIME_ENVIRONMENT_HEADING)
-        volatile_parts.append(f"{_pb.RUNTIME_ENVIRONMENT_HEADING}\n\n{environment_hints}\n\n{_pb.RUNTIME_ENVIRONMENT_END}")
+        # Embedder hints are prose too; reserve the delimiter for the renderer. Only a line that IS
+        # the heading can be read as one, so only whole lines are escaped (a short custom heading
+        # may also occur inside paths or sentences).
+        (heading, end), *_ = _pb.runtime_environment_markers()
+        environment_hints = re.sub(rf"(?m)^{re.escape(heading)}$", lambda m: "> " + m.group(0), environment_hints)
+        volatile_parts.append(f"{heading}\n\n{environment_hints}\n\n{end}")
     return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": _join_tier(volatile_parts)}
 
 

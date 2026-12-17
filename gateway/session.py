@@ -403,11 +403,26 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
     def _chat_label(chat_id: str) -> str:
         return _hash_chat_id(chat_id) if redact_pii else chat_id
 
-    from agent.prompt_builder import SESSION_CONTEXT_HEADER
-    lines: list[str] = SESSION_CONTEXT_HEADER.split("\n") if SESSION_CONTEXT_HEADER else []
+    from agent import prompt_builder as _pb
+
+    def render(template: str, /, **values: Any) -> str:
+        # A YAML ``|`` block ends in a newline; lines are joined with "\n" here.
+        return _pb.render_prompt_template(template, **values).rstrip("\n")
+
+    def text(name: str) -> str:
+        """A literal (placeholder-free) wording constant."""
+        return str(getattr(_pb, name, "") or "").rstrip("\n")
+
+    def _add(*new: str) -> None:
+        lines.extend(line.rstrip("\n") for line in new if line and line.strip())
+
+    # Wording lives in agent/prompt_builder.py ("System prompt tail") so prompt_overrides.yaml can
+    # replace it; a cleared line is dropped. Values are sanitized here before reaching a template.
+    header = _pb.SESSION_CONTEXT_HEADER
+    lines: list[str] = header.split("\n") if header else []
     platform_name = src.platform.value.title()
     if src.platform == Platform.LOCAL:
-        lines.append(f"**Source:** {platform_name} (the machine running this agent)")
+        _add(render("SESSION_CONTEXT_SOURCE_LOCAL", platform=platform_name))
     else:
         desc = src.description
         if redact_pii:
@@ -415,14 +430,13 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
             user = src.user_name or (_hash_sender_id(src.user_id) if src.user_id else "user")
             chat = src.chat_name or _chat_label(src.chat_id)
             desc = SessionSource._describe(src.chat_type, user, chat)
-        lines.append(f"**Source:** {platform_name} ({_format_untrusted_prompt_value(desc)})")
+        _add(render("SESSION_CONTEXT_SOURCE", platform=platform_name, description=_format_untrusted_prompt_value(desc)))
 
     if src.chat_topic:
-        lines.append(f"**Channel Topic:** {_format_untrusted_prompt_value(src.chat_topic)}")
+        _add(render("SESSION_CONTEXT_CHANNEL_TOPIC", topic=_format_untrusted_prompt_value(src.chat_topic)))
 
     if src.platform == Platform.MATRIX:
-        lines += [
-            "",
+        lines += [""] * bool(lines) + [
             f"**Matrix Room:** {_format_untrusted_prompt_value(src.chat_name or src.chat_id)}",
             f"**Matrix Room ID:** {_chat_label(src.chat_id)}",
         ]
@@ -437,44 +451,50 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
     # Shared multi-user sessions: never pin one user name in the system prompt (changes per turn ->
     # busts the prompt cache); sender names are prefixed on each user message instead.
     if context.shared_multi_user_session:
-        session_label = "Multi-user thread" if src.thread_id else "Multi-user session"
-        lines.append(
-            f"**Session type:** {session_label} — messages are prefixed with [sender name]. "
-            "Multiple users may participate."
-        )
+        _add(text("SESSION_CONTEXT_MULTI_USER_THREAD" if src.thread_id else "SESSION_CONTEXT_MULTI_USER_SESSION"))
     elif src.user_name:
-        lines.append(f"**User:** {_format_untrusted_prompt_value(src.user_name)}")
+        _add(render("SESSION_CONTEXT_USER", user=_format_untrusted_prompt_value(src.user_name)))
     elif src.user_id:
         uid = _hash_sender_id(src.user_id) if redact_pii else src.user_id
-        lines.append(f"**User ID:** {_format_untrusted_prompt_value(uid)}")
+        _add(render("SESSION_CONTEXT_USER_ID", user_id=_format_untrusted_prompt_value(uid)))
 
     lines.extend(_PLATFORM_NOTES.get(src.platform, lambda ctx: [])(context))
-    platforms_list = ["local (files on this machine)"] + [
-        f"{p.value}: Connected ✓" for p in context.connected_platforms if p != Platform.LOCAL
+    platforms_list = [text("SESSION_CONTEXT_LOCAL_PLATFORM_ITEM")] + [
+        render("SESSION_CONTEXT_CONNECTED_PLATFORM_ITEM", platform=p.value)
+        for p in context.connected_platforms if p != Platform.LOCAL
     ]
-    lines.append(f"**Connected Platforms:** {', '.join(platforms_list)}")
+    if platforms := ", ".join(p for p in platforms_list if p):
+        _add(render("SESSION_CONTEXT_CONNECTED_PLATFORMS", platforms=platforms))
+
+    def _section(header_line: str, items: list[str]) -> None:
+        # Nothing to list → no section (a header alone is dropped too); the blank separator
+        # only goes between blocks, never at the very top.
+        body = [line for line in items if line]
+        if body:
+            lines.extend([""] * bool(lines) + [header_line] * bool(header_line) + body)
 
     if context.home_channels:
-        lines += ["", "**Home Channels (default destinations):**"]
-        for platform, home in context.home_channels.items():
-            safe_name = _format_untrusted_prompt_value(home.name)
-            safe_id = _format_untrusted_prompt_value(_chat_label(home.chat_id))
-            lines.append(f"  - {platform.value}: {safe_name} (ID: {safe_id})")
+        _section(text("SESSION_CONTEXT_HOME_CHANNELS_HEADER"), [
+            render("SESSION_CONTEXT_HOME_CHANNEL_ITEM", platform=platform.value,
+                   name=_format_untrusted_prompt_value(home.name),
+                   chat_id=_format_untrusted_prompt_value(_chat_label(home.chat_id)))
+            for platform, home in context.home_channels.items()
+        ])
 
-    lines += ["", "**Delivery options for scheduled tasks:**"]
     from hermes_constants import display_hermes_home
     if src.platform == Platform.LOCAL:
-        lines.append("- `\"origin\"` → Local output (saved to files)")
+        origin = text("SESSION_CONTEXT_DELIVERY_ORIGIN_LOCAL")
     else:
-        _origin_label = _format_untrusted_prompt_value(src.chat_name or _chat_label(src.chat_id))
-        lines.append(f"- `\"origin\"` → Back to this chat ({_origin_label})")
-
-    lines.append(f"- `\"local\"` → Save to local files only ({display_hermes_home()}/cron/output/)")
-    for platform, home in context.home_channels.items():
-        home_name = _format_untrusted_prompt_value(home.name)
-        lines.append(f"- `\"{platform.value}\"` → Home channel ({home_name})")
-
-    lines += ["", "*For explicit targeting, use `\"platform:chat_id\"` format if the user provides a specific chat ID.*"]
+        origin = render("SESSION_CONTEXT_DELIVERY_ORIGIN_CHAT",
+                        chat=_format_untrusted_prompt_value(src.chat_name or _chat_label(src.chat_id)))
+    _section(text("SESSION_CONTEXT_DELIVERY_HEADER"), [
+        origin,
+        render("SESSION_CONTEXT_DELIVERY_LOCAL", path=f"{display_hermes_home()}/cron/output/"),
+        *(render("SESSION_CONTEXT_DELIVERY_HOME_CHANNEL", platform=platform.value,
+                 name=_format_untrusted_prompt_value(home.name))
+          for platform, home in context.home_channels.items()),
+    ])
+    _section("", [text("SESSION_CONTEXT_EXPLICIT_TARGETING")])
     return "\n".join(lines)
 
 
