@@ -575,7 +575,10 @@ def _get_provider_models(
 
 
 _OPENROUTER_CATALOG_PROVIDERS = frozenset({"openrouter"})
-_VERTEX_CATALOG_PROVIDERS = frozenset({"vertex", "google-vertex"})
+# Google catalogs key Gemini ids bare; Hermes accepts ``google/`` (Vertex's OpenAI-compat picker) and
+# ``gemini/`` (aggregator form, stripped again by ``normalize_model_for_provider`` before the wire).
+_GOOGLE_CATALOG_PROVIDERS = frozenset({"vertex", "google-vertex", "gemini", "google"})
+_GOOGLE_MODEL_PREFIXES = ("google/", "gemini/")
 _ANTHROPIC_CATALOG_PROVIDERS = frozenset({"anthropic"})
 # Match dotted Claude version tokens (e.g. ``claude-opus-4.8`` -> ``claude-opus-4-8``) so
 # catalog lookup mirrors ``anthropic_message_convert.normalize_model_name`` on direct Anthropic.
@@ -591,8 +594,9 @@ def _catalog_lookup_aliases(provider: str, model: str) -> list[str]:
       excludes ``:free``, ``:batch``, ``:extended``, and ``:thinking`` — those are real catalog
       SKUs with their own entries and sometimes different context windows; stripping them would
       over-report a window and break ``model_overrides`` ``_default`` fill-gap semantics.
-    - ``vertex``: Hermes's OpenAI-compat picker prefixes Gemini IDs with ``google/`` while
-      models.dev keys ``google-vertex`` without it.
+    - ``vertex`` / ``gemini`` / ``google``: Gemini IDs written as ``google/<id>`` (Vertex's
+      OpenAI-compat picker) or ``gemini/<id>`` (aggregator form in config.yaml) while models.dev
+      keys them bare.
     - ``anthropic``: ``anthropic/`` prefix and dotted versions (``claude-opus-4.8``) that
       Anthropic wire normalization maps onto the hyphenated catalog slug (``claude-opus-4-8``).
     """
@@ -601,10 +605,10 @@ def _catalog_lookup_aliases(provider: str, model: str) -> list[str]:
     if prov in _OPENROUTER_CATALOG_PROVIDERS:
         if (routed_base := openrouter_variant_base(model)) is not None:
             candidates.append(routed_base)
-    elif prov in _VERTEX_CATALOG_PROVIDERS:
-        if model.lower().startswith("google/") and "/" in model:
+    elif prov in _GOOGLE_CATALOG_PROVIDERS:
+        if model.lower().startswith(_GOOGLE_MODEL_PREFIXES):
             bare = model.split("/", 1)[1]
-            if bare and bare != model:
+            if bare:
                 candidates.append(bare)
     elif prov in _ANTHROPIC_CATALOG_PROVIDERS:
         bare = model.split("/", 1)[1] if model.lower().startswith("anthropic/") else model
