@@ -1459,6 +1459,17 @@ class TestBedrockAndVertexModelsDevMapping:
                 },
             },
         },
+        "google": {
+            "id": "google",
+            "models": {
+                "gemini-3.8-flash": {
+                    "id": "gemini-3.8-flash",
+                    "attachment": True,
+                    "modalities": {"input": ["text", "image", "video", "audio", "pdf"], "output": ["text"]},
+                    "limit": {"context": 1048576, "output": 65536},
+                },
+            },
+        },
         "anthropic": {
             "id": "anthropic",
             "models": {
@@ -1491,6 +1502,16 @@ class TestBedrockAndVertexModelsDevMapping:
         assert opus is not None and opus.supports_vision is True
         assert gemini is not None and gemini.supports_vision is True
         assert gemini.context_window == 1048576
+
+    def test_gemini_resolves_gemini_and_google_prefixed_ids(self):
+        with patch("agent.models_dev.fetch_models_dev", return_value=self.REGISTRY):
+            for provider in ("gemini", "google"):
+                for model in ("gemini/gemini-3.8-flash", "google/gemini-3.8-flash"):
+                    caps = get_model_capabilities(provider, model)
+                    assert caps is not None and caps.supports_vision is True, (provider, model)
+                    assert caps.context_window == 1048576
+            # Only the provider's own vendor prefixes are aliases; a router prefix stays unknown.
+            assert get_model_capabilities("gemini", "4router-gemini/gemini-3.8-flash") is None
 
     def test_anthropic_normalizes_dotted_and_vendor_prefixed_claude_ids(self):
         with patch("agent.models_dev.fetch_models_dev", return_value=self.REGISTRY):
