@@ -45,6 +45,11 @@ def _png(path, size=(16, 16), noisy=False):
     return str(path)
 
 
+def _content_key(path) -> str:
+    with open(path, "rb") as fh:
+        return budget.image_key(str(path), budget.content_digest(fh.read()))
+
+
 def _load(image, region=None):
     return asyncio.get_event_loop().run_until_complete(_vision_analyze_native(image, "q", region=region))
 
@@ -67,7 +72,7 @@ class TestRepeatCap:
             assert _embedded(_load(shot, region=[0, 0, 8, 8]))
             assert _embedded(_load(shot))
             refused = _load(shot, region=[4, 4, 12, 12])
-            other = _load(_png(tmp_path / "other.png"))
+            other = _load(_png(tmp_path / "other.png", size=(17, 17)))
         assert isinstance(refused, str)
         payload = json.loads(refused)
         assert payload["success"] is False
@@ -93,7 +98,7 @@ class TestRepeatCap:
             for th in threads:
                 th.join()
         assert sum(results) == 3
-        assert budget._repeat_counts[("child-parallel", budget._image_key(shot))] == 3
+        assert budget._repeat_counts[("child-parallel", _content_key(shot))] == 3
 
     def test_failed_embed_releases_its_reserved_slot(self, tmp_path):
         """A refused/failed load (missing file) must not burn one of the three slots."""
@@ -102,7 +107,58 @@ class TestRepeatCap:
             for _ in range(3):
                 assert json.loads(_load(str(tmp_path / "missing.png")))["success"] is False
             assert all(_embedded(_load(shot)) for _ in range(3))
-        assert ("child-release", budget._image_key(str(tmp_path / "missing.png"))) not in budget._repeat_counts
+        assert budget._repeat_counts == {("child-release", _content_key(shot)): 3}
+
+    def test_rewrite_during_a_failed_embed_releases_the_reserved_image(self, tmp_path, monkeypatch):
+        """The slot is keyed on the bytes that were resolved: a capture rewriting the file before
+        the embed fails must give back that slot, not one for the new pixels."""
+        from tools import vision_tools
+
+        shot = _png(tmp_path / "shot.png")
+        reserved_key = _content_key(shot)
+
+        async def rewrite_then_fail(*args, **kwargs):
+            _png(tmp_path / "shot.png", size=(30, 30))
+            raise vision_tools._ImagePrepError("decode failed")
+
+        monkeypatch.setattr(vision_tools, "_prepare_image", rewrite_then_fail)
+        with delegated_child_context("child-race"):
+            assert json.loads(_load(shot))["success"] is False
+        assert reserved_key != _content_key(shot)
+        assert not budget._repeat_counts
+
+    def test_source_is_read_once_through_image_source(self, tmp_path, monkeypatch):
+        """The cap keys on what ``resolve_image_source`` returned (its file checks, size cap and
+        backend routing apply); nothing else opens the source file."""
+        from pathlib import Path
+
+        shot = _png(tmp_path / "shot.png")
+        reads = []
+        real_open = Path.open
+
+        def counting_open(self, *args, **kwargs):
+            if str(self) == shot:
+                reads.append(args)
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", counting_open)
+        with delegated_child_context("child-once"):
+            assert _embedded(_load(shot))
+        assert len(reads) == 1
+
+    def test_overwritten_screenshot_path_is_a_new_image(self, tmp_path):
+        """A GUI loop re-captures into one path after each action: every new capture embeds,
+        while the same bytes stay one image whatever path or copy they are loaded from."""
+        shot = tmp_path / "gui.png"
+        with delegated_child_context("child-overwrite"):
+            for step in range(6):
+                _png(shot, size=(16 + step, 16))
+                assert _embedded(_load(str(shot))), f"capture {step} was refused"
+            _png(tmp_path / "copy.png", size=(21, 16))  # same bytes as the last capture
+            assert _embedded(_load(str(shot)))
+            assert _embedded(_load(str(tmp_path / "copy.png")))
+            refused = _load(str(tmp_path / "copy.png"), region=[0, 0, 8, 8])
+        assert json.loads(refused)["success"] is False
 
     def test_main_agent_is_unlimited_unless_configured(self, tmp_path):
         shot = _png(tmp_path / "shot.png")
