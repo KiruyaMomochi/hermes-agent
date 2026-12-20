@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from tools.code_execution_rpc import ScriptGrant
 from tools.code_kernel_remote import (
     _REMOTE_KERNELS,
     RemoteKernel,
@@ -83,7 +84,7 @@ def _run(env, code="print(1)", *, task="t1", reset=False, timeout=10,
          tools=frozenset({"read_file"})):
     return execute_in_remote_kernel(
         code, env=env, env_type="ssh", task_env_id=task,
-        sandbox_tools=tools, timeout=timeout,
+        sandbox_tools=tools, callable_tools=ScriptGrant(tools), timeout=timeout,
         max_tool_calls=5, reset=reset,
     )
 
@@ -242,7 +243,7 @@ class TestIdleReapAndCapEviction(RemoteKernelBase):
         env = ScriptedEnv(_spawn_ok_handlers([_cell(), _cell()]))
         execute_in_remote_kernel(
             "print(1)", env=env, env_type="ssh", task_env_id="stale",
-            sandbox_tools=frozenset(), timeout=10, max_tool_calls=5,
+            sandbox_tools=frozenset(), callable_tools=ScriptGrant(frozenset()), timeout=10, max_tool_calls=5,
             reset=False, idle_exit=1800,
         )
         self.assertEqual(len(_REMOTE_KERNELS), 1)
@@ -254,7 +255,7 @@ class TestIdleReapAndCapEviction(RemoteKernelBase):
         # without ever touching or reviving it.
         execute_in_remote_kernel(
             "print(1)", env=env, env_type="ssh", task_env_id="fresh",
-            sandbox_tools=frozenset(), timeout=10, max_tool_calls=5,
+            sandbox_tools=frozenset(), callable_tools=ScriptGrant(frozenset()), timeout=10, max_tool_calls=5,
             reset=False, idle_exit=1800,
         )
         owners = {key[0] for key in _REMOTE_KERNELS}
@@ -267,7 +268,7 @@ class TestIdleReapAndCapEviction(RemoteKernelBase):
             for i in range(3):
                 execute_in_remote_kernel(
                     "print(1)", env=env, env_type="ssh", task_env_id=f"owner-{i}",
-                    sandbox_tools=frozenset(), timeout=10, max_tool_calls=5,
+                    sandbox_tools=frozenset(), callable_tools=ScriptGrant(frozenset()), timeout=10, max_tool_calls=5,
                     reset=False, idle_exit=1800,
                 )
             self.assertEqual(len(_REMOTE_KERNELS), 2)
@@ -280,7 +281,7 @@ class TestIdleReapAndCapEviction(RemoteKernelBase):
         def call(owner):
             return execute_in_remote_kernel(
                 "print(1)", env=env, env_type="ssh", task_env_id=owner,
-                sandbox_tools=frozenset(), timeout=10, max_tool_calls=5,
+                sandbox_tools=frozenset(), callable_tools=ScriptGrant(frozenset()), timeout=10, max_tool_calls=5,
                 reset=False, idle_exit=1800,
             )
 
@@ -469,7 +470,7 @@ class TestRemotePerCallSpillE2E(RemoteKernelBase):
                 f"sys.stdout.write('\\x1b[31m{secret}\\x1b[0m\\n' "
                 "+ 'x' * 80_000 + '\\nTAIL\\n')\n")
         out = json.loads(_run_remote_per_call(
-            env, "local", code, "t-e2e-spill", frozenset(),
+            env, "local", code, "t-e2e-spill", frozenset(), ScriptGrant(frozenset()),
             timeout=60, max_tool_calls=5, exec_start=time.monotonic()))
         self.assertEqual(out["status"], "success", out)
         self.assertNotIn(secret, out["output"])  # inline copy is masked

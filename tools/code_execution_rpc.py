@@ -14,11 +14,17 @@ import shlex
 import socket
 import threading
 import time
+from collections.abc import Mapping, Set as AbstractSet
+from types import MappingProxyType
+from typing import Any, Optional
 
 from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
+from agent.tool_caller import calling_agent, invoke_as_caller
+from session_rules.turns import _multimodal_text_summary
 from tools.builtin.files.tracking import programmatic_file_read
-from tools.registry import tool_error
+from tools.connectors import CONNECTOR_BATCH_SENTINEL, is_connector_name
+from tools.registry import registry, tool_error
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -32,20 +38,70 @@ MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release"}
 
 
-def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **identity) -> str:
-    """Run one tool call a sandbox script made, then record it like the same call made directly."""
+def bridge_only(name: object) -> bool:
+    """A name only the ``tool_call`` bridge resolves: a hosted connector tool, or an MCP tool with
+    no registry entry (its server is parked until the bridge revives it)."""
+    if is_connector_name(name):
+        return name != CONNECTOR_BATCH_SENTINEL
+    return isinstance(name, str) and name.startswith("mcp__") and registry.get_entry(name) is None
+
+
+class ScriptGrant(AbstractSet):
+    """The tools an execute_code script may call: ``names``, plus with ``bridged`` (the session has
+    ``tool_call``) the bridge-only names, which ``dispatch_sandbox_call`` sends through the bridge
+    so its session-scoped resolution decides each one. Iterates ``names`` only.
+
+    ``scope`` is the caller's toolset scope (``handle_function_call`` kwargs). With no calling
+    agent to carry one, the script's calls resolve under it (bridge catalog, connectors, parked
+    MCP), so a script reaches no more than its caller could directly. None = unrestricted."""
+
+    def __init__(self, names: AbstractSet[str], bridged: bool = False,
+                 enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None):
+        self.names = frozenset(names)
+        self.bridged = bridged
+        # Only the restrictions set: an unrestricted caller's script calls keep the plain call shape.
+        self.scope = MappingProxyType({key: value for key, value in (
+            ("enabled_toolsets", enabled_toolsets), ("disabled_toolsets", disabled_toolsets)) if value is not None})
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.names or (self.bridged and bridge_only(name))
+
+    def __iter__(self):
+        return iter(self.names)
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def __repr__(self) -> str:
+        return f"ScriptGrant({sorted(self.names)!r}, bridged={self.bridged})"
+
+
+def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str,
+                          scope: Optional[Mapping[str, Any]] = None, **identity) -> str:
+    """Run one tool call a sandbox script made, then record it like the same call made directly.
+    Inside an agent turn the call runs with that agent's authority (``agent.tool_caller``), so
+    agent-bound tools (delegate_task, memory, memory-provider tools) work as they do top-level.
+    Without an agent it goes to the registry under the grant's ``scope`` (``ScriptGrant.scope``).
+    A bridge-only name runs as the ``tool_call`` the model would make for it."""
     # health: allow PLC0415 -- tools.calls triggers discovery of code_execution_tool, which imports this module.
     from tools import calls as tool_calls
 
+    name, args = tool_name, tool_args
+    if bridge_only(tool_name):
+        name, args = "tool_call", {"calls": [{"name": tool_name, "arguments": tool_args}]}
+    agent = calling_agent()
     with programmatic_file_read():
-        result = tool_calls.handle_function_call(tool_name, tool_args, task_id=task_id, **identity)
+        if agent is None:
+            result = tool_calls.handle_function_call(name, args, task_id=task_id, **(scope or {}), **identity)
+        else:
+            result = invoke_as_caller(agent, name, args, task_id)
     note_nested_tool_call(tool_name, tool_args, task_id, result)
     return result
 
 
-def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
+def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None, scope=None):
     def dispatch(tool_name, tool_args):
-        return dispatch_sandbox_call(tool_name, tool_args, task_id, session_id=session_id,
+        return dispatch_sandbox_call(tool_name, tool_args, task_id, scope, session_id=session_id,
                                      turn_id=turn_id, conversation_id=conversation_id)
     return dispatch
 
@@ -114,11 +170,12 @@ class RpcLog(list):
     limit_error: dict[str, str] | None = None
 
 
-def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_counter: list,
+def _handle_rpc_request(request: dict, *, allowed_tools: AbstractSet[str], tool_call_counter: list,
                         max_tool_calls: int, dispatch, tool_call_log: list, call_start: float,
                         where: str) -> str:
-    """Enforce allow-list + budget, then dispatch one authenticated request. Only a dispatched
-    call consumes budget and is logged; refusals are free."""
+    """Enforce allow-list + budget, then dispatch one authenticated request; returns the response
+    as one wire line (``_wire_line``). Only a dispatched call consumes budget and is logged;
+    refusals are free."""
     tool_name = request.get("tool", "")
     tool_args = request.get("args", {})
     if tool_name not in allowed_tools:
@@ -140,14 +197,29 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
     except Exception as exc:
         logger.error("Tool call failed in %s: %s", where, exc, exc_info=True)
         result = tool_error(str(exc))
+    text = result if isinstance(result, str) else _multimodal_text_summary(result)
     tool_call_counter[0] += 1
     entry = {"tool": tool_name, "args_preview": str(tool_args)[:80],
              "duration": round(time.monotonic() - call_start, 2)}
-    error = _result_error(result)
+    error = _result_error(text)
     if error:
         entry["error"] = error
     tool_call_log.append(entry)
-    return result
+    return _wire_line(text)
+
+
+def _wire_line(text: str) -> str:
+    """One newline-free JSON document per response, which the client parses (and parses again
+    when it decodes to a string). A one-line JSON result travels as-is; any other text (plain or
+    multiline, from agent tools, MCP or memory providers) travels JSON-encoded, so it neither
+    fails the client's parse nor splits the line protocol."""
+    if "\n" not in text:
+        try:
+            json.loads(text)
+            return text
+        except ValueError:
+            pass
+    return json.dumps(text, ensure_ascii=False)
 
 
 def _result_error(result) -> str:
@@ -173,7 +245,7 @@ def tool_errors_since(tool_call_log: list, start: int = 0) -> list:
 
 
 def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: list,
-                     tool_call_counter: list, max_tool_calls: int, allowed_tools: frozenset,
+                     tool_call_counter: list, max_tool_calls: int, allowed_tools: AbstractSet[str],
                      stop_event: threading.Event, rpc_token: str, dispatch=None):
     """Accept one client and serve newline-delimited JSON requests until it disconnects, idles
     300s, or the call limit is reached. ``tool_call_counter`` is a mutable ``[int]``. ``dispatch``
@@ -241,12 +313,12 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
 
 
 def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_call_counter: list,
-                   max_tool_calls: int, allowed_tools: frozenset, stop_event: threading.Event,
+                   max_tool_calls: int, allowed_tools: ScriptGrant, stop_event: threading.Event,
                    rpc_token: str, session_id=None, turn_id=None, conversation_id=None):
     """Poll the remote filesystem for request files and answer them. Background thread; each
     ``env.execute()`` is an independent process, so this is safe alongside the script-execution
     thread. Malformed or unauthorized requests are removed without a response."""
-    dispatch = _default_dispatch(task_id, session_id, turn_id, conversation_id)
+    dispatch = _default_dispatch(task_id, session_id, turn_id, conversation_id, allowed_tools.scope)
     poll_interval = 0.1
     quoted_rpc_dir = shlex.quote(rpc_dir)
     while not stop_event.is_set():

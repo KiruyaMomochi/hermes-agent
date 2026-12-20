@@ -47,6 +47,7 @@ from agent.inline_tool_executors import (
 from agent.interpreter_shutdown import interpreter_shutting_down
 from agent.message_metadata import stamp_data_use, tag_turn_row
 from agent.session_persistence import sync_rewritten_tool_rows
+from agent.tool_caller import bound_calling_agent
 from agent.tool_batch_publication import ConcurrentBatchLanding
 from agent.tool_dispatch_evidence import DISPATCH_INTERRUPTED, refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
@@ -741,8 +742,8 @@ def _dispatch_authorized_once(
             emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
         from tools.mcp.elicitation import bound_form_asker
         with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
-                bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent), \
-                enforcing(approved):
+                bound_form_asker(getattr(agent, "clarify_callback", None)), \
+                bound_calling_agent(agent), enforcing(approved):
             try:
                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
                     return _blocked(json.loads(receipt), "effect_fence")

@@ -34,13 +34,14 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
 from hermes_cli._subprocess_compat import agent_job_prefix
-from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call
+from tools.code_execution_rpc import RpcLog, ScriptGrant, dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.results import truncation_notice
 from tools.terminal_tool_result import _cwd_fallback_note
@@ -356,12 +357,15 @@ class CellAuthority:
     """
 
     def __init__(self, task_id: str, session_id: str | None = None, turn_id: str | None = None,
-                 conversation_id: str | None = None):
+                 conversation_id: str | None = None, allowed_tools: ScriptGrant = ScriptGrant(frozenset())):
         import contextvars
         self.task_id = task_id
         self.session_id = session_id
         self.turn_id = turn_id
         self.conversation_id = conversation_id
+        # This cell's tool grant and toolset scope: the session's tools change between turns
+        # (tool_search, MCP connects) while the kernel and its RPC loop outlive them.
+        self.allowed_tools = allowed_tools
         self.ctx = contextvars.copy_context()
         self.active = True
         # ((getter, setter), captured value) per thread-local prompt callback (approval, sudo, vault unlock…)
@@ -400,7 +404,7 @@ class CellAuthority:
                 identity["turn_id"] = self.turn_id
             if self.conversation_id is not None:
                 identity["conversation_id"] = self.conversation_id
-            return dispatch_sandbox_call(tool_name, tool_args, self.task_id, **identity)
+            return dispatch_sandbox_call(tool_name, tool_args, self.task_id, self.allowed_tools.scope, **identity)
         finally:
             if previous is not None:
                 try:
@@ -685,12 +689,32 @@ def shutdown_kernels_for_delegated_child(child_session_id: str) -> None:
 atexit.register(shutdown_all_kernels)
 
 
-def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
-                 sandbox_tools: frozenset) -> None:
+class _CellGrant(AbstractSet):
+    """The allow-list a kernel's RPC loop checks: the CURRENT cell's grant, read per request (the
+    loop outlives cells). Empty between cells and once a cell's authority retires."""
+
+    def __init__(self, kernel: SessionKernel):
+        self._kernel = kernel
+
+    def _names(self) -> AbstractSet[str]:
+        authority = self._kernel.cell_authority
+        return authority.allowed_tools if authority is not None and authority.active else frozenset()
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._names()
+
+    def __iter__(self):
+        return iter(self._names())
+
+    def __len__(self) -> int:
+        return len(self._names())
+
+
+def _rpc_forever(kernel: SessionKernel, max_tool_calls: int) -> None:
     """Serve tool RPC for the kernel's whole life: ``_rpc_server_loop`` returns on disconnect or
     its 300s idle timeout, and a kernel idles longer between cells, so re-accept until teardown
     (the client stub reconnects: HERMES_RPC_PERSISTENT). The serving thread carries NO frozen
-    authority — every dispatch routes through the CURRENT cell's ``CellAuthority``."""
+    authority — every dispatch routes through the CURRENT cell's ``CellAuthority`` and grant."""
     from tools.code_execution_rpc import _rpc_server_loop
     from tools.registry import tool_error
     def _dispatch(tool_name: str, tool_args: dict) -> str:
@@ -701,9 +725,10 @@ def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
     sock = kernel.server_sock
     if sock is None:
         return
+    grant = _CellGrant(kernel)
     while not kernel.stop_event.is_set():
         _rpc_server_loop(sock, "", kernel.tool_call_log, kernel.tool_call_counter,
-                         max_tool_calls, sandbox_tools, kernel.stop_event, kernel.rpc_token,
+                         max_tool_calls, grant, kernel.stop_event, kernel.rpc_token,
                          dispatch=_dispatch)
 
 
@@ -862,7 +887,7 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
             close_handle(parent_handle)
     # Deliberately NOT propagate_context_to_thread: that would freeze the spawning cell's
     # context/callbacks into the server thread for life. Authority is rebound per cell.
-    for target, args in ((_rpc_forever, (kernel, max_tool_calls, sandbox_tools)),
+    for target, args in ((_rpc_forever, (kernel, max_tool_calls)),
                          (_stdout_reader, (kernel,)), (_stderr_reader, (kernel,))):
         threading.Thread(target=target, args=args, daemon=True).start()
     _ensure_background_reaper()
@@ -1180,12 +1205,15 @@ def _cwd_fallback_fields(missing_cwd: str, *ran_in: Any) -> dict[str, str]:
 
 def execute_in_session_kernel(
     code: str, *, task_id: str, mode: str, child_python: str, child_cwd: str,
-    sandbox_tools: frozenset, timeout: int, max_tool_calls: int, reset: bool, is_interrupted,
+    sandbox_tools: frozenset, callable_tools: ScriptGrant, timeout: int, max_tool_calls: int,
+    reset: bool, is_interrupted,
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
     missing_cwd: str = "",
 ) -> str:
-    """Run one cell in the (owner, mode, python, tools) session kernel. The owner is the
-    session key (``_resolve_owner``), not the per-turn task id, so state survives across turns."""
+    """Run one cell in the (owner, mode, python, typed-stub tools) session kernel. The owner is the
+    session key (``_resolve_owner``), not the per-turn task id, so state survives across turns.
+    ``callable_tools`` is this cell's grant, not part of the key: a session whose tools change
+    between turns keeps its kernel."""
     # One physical directory for spawn and every cell: a lexical abspath would collapse ``..``
     # after a symlink, which the OS does not.
     child_cwd = os.path.realpath(child_cwd) if child_cwd else ""
@@ -1199,7 +1227,8 @@ def execute_in_session_kernel(
     kernel, state_reset = _acquire_kernel(key, reset, pinned=is_delegated_child_context())
     try:
         return _run_cell(kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
-                         sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
+                         sandbox_tools=sandbox_tools, callable_tools=callable_tools, timeout=timeout,
+                         max_tool_calls=max_tool_calls,
                          is_interrupted=is_interrupted, exec_start=exec_start, state_reset=state_reset,
                          session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
                          missing_cwd=missing_cwd)
@@ -1215,14 +1244,14 @@ def execute_in_session_kernel(
 
 
 def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, child_python: str,
-              child_cwd: str, sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
-              is_interrupted, exec_start: float, state_reset: bool,
+              child_cwd: str, sandbox_tools: frozenset, callable_tools: ScriptGrant, timeout: int,
+              max_tool_calls: int, is_interrupted, exec_start: float, state_reset: bool,
               session_id: str | None = None, turn_id: str | None = None,
               conversation_id: str | None = None, missing_cwd: str = "") -> str:
     reused, lost_why = True, ""
     # Captured on the calling thread BEFORE the cell runs (the snapshot a per-call RPC thread
-    # would get) and installed on the kernel so RPC dispatches under THIS cell's identity.
-    authority = CellAuthority(task_id, session_id, turn_id, conversation_id)
+    # would get) and installed on the kernel so RPC dispatches under THIS cell's identity and grant.
+    authority = CellAuthority(task_id, session_id, turn_id, conversation_id, allowed_tools=callable_tools)
     with kernel.lock:
         try:
             if kernel.proc is None:

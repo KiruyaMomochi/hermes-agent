@@ -413,9 +413,17 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
     if function_name == "execute_code":
         dispatch_kwargs["turn_id"] = ids.turn_id
-        # Prefer the caller's list so subagents can't overwrite the parent's
-        # tool set via the process-global.
-        dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else schemas._last_resolved_tool_names
+        # Prefer the caller's list so subagents can't overwrite the parent's tool set via the
+        # process-global. That global is ambient discovery, not a session grant: it only selects
+        # typed stubs, so call_tool gets no wider reach from it.
+        if enabled_tools is None:
+            # health: allow PLC0415 -- code_execution_tool registers during discovery, which tools.calls triggers.
+            from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS
+            enabled_tools = sorted(SANDBOX_ALLOWED_TOOLS.intersection(schemas._last_resolved_tool_names))
+        dispatch_kwargs["enabled_tools"] = enabled_tools
+        # The script's calls resolve under this caller's toolset scope when no agent carries one.
+        dispatch_kwargs["enabled_toolsets"] = enabled_toolsets
+        dispatch_kwargs["disabled_toolsets"] = disabled_toolsets
     else:
         dispatch_kwargs["user_task"] = user_task
         if function_name in {"read_file", "write_file", "patch", "search_files"}:

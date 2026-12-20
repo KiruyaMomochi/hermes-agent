@@ -32,16 +32,22 @@ from tools.registry import registry, tool_error
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
-    RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
+    RpcLog, ScriptGrant, _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
 )
 from tools.results import head_tail_split, truncation_notice
 
 logger = logging.getLogger(__name__)
 
-# Tools allowed inside the sandbox; ∩ the session's enabled tools decides which stubs are generated.
+# Tools with a typed hermes_tools stub; ∩ the session's enabled tools decides which stubs are generated.
 SANDBOX_ALLOWED_TOOLS = frozenset([
     "web_search", "web_extract", "read_file", "write_file", "search_files", "patch", "terminal",
 ])
+
+# Session tools a script may never call through call_tool. execute_code: a nested cell waits for the
+# kernel lock its own calling cell holds. tool_call: a profile may defer execute_code behind it, and
+# every tool it reaches is already callable by name. clarify: it blocks the cell on a human answer
+# that races the cell timeout. video_read: reserved, it resolves ids against the live transcript.
+SANDBOX_EXCLUDED_TOOLS = frozenset(["execute_code", "tool_call", "clarify", "video_read"])
 
 # Resource limit defaults (overridable via config.yaml → code_execution.*)
 DEFAULT_TIMEOUT = 300        # 5 minutes
@@ -150,18 +156,22 @@ _TOOL_STUBS = {
 }
 
 
+_HELPER_NAMES = ("json_parse", "shell_quote", "retry", "call_tool")
+
+
 def _missing_hermes_tools_import_hint(m, enabled_tools) -> str:
     missing = m.group(1)
-    if missing in {"json_parse", "shell_quote", "retry"}:
+    if missing in _HELPER_NAMES:
         return (f"Import helpers with `from hermes_tools import {missing}`. "
                 "If that import failed, the generated module may be stale or another "
                 "hermes_tools may be first on sys.path. Check hermes_tools.__file__ "
                 "and retry with reset=true.")
     available = sorted(_sandbox_tools_for(enabled_tools))
     available_text = ", ".join(available) or "none"
-    return (f"'{missing}' is not available inside the execute_code sandbox. "
-            f"Importable tools here: {available_text}. For anything "
-            "else, use the normal tool call instead of execute_code.")
+    return (f"'{missing}' has no importable helper in hermes_tools. "
+            f"Importable tools here: {available_text}. Any other tool this "
+            "session can call runs by name: `from hermes_tools import call_tool`, "
+            f"then call_tool({missing!r}, **args).")
 
 
 # (regex, formatter(match, enabled_tools)) — first match wins. Production mining (state.db) ranked
@@ -169,7 +179,7 @@ def _missing_hermes_tools_import_hint(m, enabled_tools) -> str:
 # imports, treating tool results as strings, importing third-party packages absent from the sandbox.
 _FAILURE_HINT_RULES = (
     (r"cannot import name '(\w+)' from 'hermes_tools'", _missing_hermes_tools_import_hint),
-    (r"NameError: name '(json_parse|shell_quote|retry)' is not defined",
+    (r"NameError: name '(json_parse|shell_quote|retry|call_tool)' is not defined",
      lambda m, _: f"Import {m.group(1)} before calling it: "
                   f"from hermes_tools import {m.group(1)}"),
     (r"ModuleNotFoundError: No module named '([\w.]+)'",
@@ -200,7 +210,8 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
 
 def generate_hermes_tools_module(enabled_tools: list[str],
                                  transport: str = "uds") -> str:
-    """Source of the hermes_tools.py stub module for SANDBOX_ALLOWED_TOOLS ∩ *enabled_tools*.
+    """Source of the hermes_tools.py stub module: typed stubs for SANDBOX_ALLOWED_TOOLS ∩
+    *enabled_tools*, plus the helpers (``call_tool`` reaches every other granted tool by name).
     ``transport``: ``"uds"`` (local socket client) or ``"file"`` (file RPC, remote backends)."""
     header = _FILE_TRANSPORT_HEADER if transport == "file" else _UDS_TRANSPORT_HEADER
     return header + "\n".join(
@@ -249,6 +260,16 @@ def retry(fn, max_attempts=3, delay=2):
             if attempt < max_attempts - 1:
                 time.sleep(delay * (2 ** attempt))
     raise last_err
+
+
+def call_tool(*name, **args):
+    """Call any tool this session can call, by name, with the arguments a direct call takes:
+        call_tool("delegate_task", goal=open("brief.md").read())
+    Returns the parsed result (a dict for a JSON result, else the text). The name is positional
+    only (no 3.8 `/` here: remote interpreters may be older), so a tool argument may be `name`."""
+    if len(name) != 1:
+        raise TypeError("call_tool takes the tool name as its only positional argument")
+    return _call(name[0], args)
 
 '''
 
@@ -316,7 +337,7 @@ def _call(tool_name, args):
                     if buf.endswith(b"\\n"):
                         break
                 break
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError) as _err:
                 global _sock
                 try:
                     if _sock is not None:
@@ -324,7 +345,8 @@ def _call(tool_name, args):
                 except OSError:
                     pass
                 _sock = None
-                if _attempt + 1 >= _attempts:
+                # A timeout means the agent is still running this call: re-sending would run it twice.
+                if _attempt + 1 >= _attempts or isinstance(_err, socket.timeout):
                     raise
     raw = buf.decode().strip()
     result = json.loads(raw)
@@ -598,7 +620,7 @@ def _finish_remote_kernel_result(kernel_result: dict[str, Any], *,
 
 
 def _sandbox_tools_for(enabled_tools: Optional[list[str]]) -> frozenset:
-    """Tri-state sandbox tool resolution. None → legacy default (every sandbox tool); an
+    """Typed-stub tools, tri-state. None → legacy default (every sandbox tool); an
     explicit list (possibly empty) → exact intersection with SANDBOX_ALLOWED_TOOLS, so an
     empty grant denies all rather than broadening to the default
     (SECURITY-CLASS-faf9d60580300e16 / #84271)."""
@@ -607,9 +629,24 @@ def _sandbox_tools_for(enabled_tools: Optional[list[str]]) -> frozenset:
     return frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools))
 
 
+def _callable_tools_for(enabled_tools: Optional[list[str]], enabled_toolsets: Optional[list[str]] = None,
+                        disabled_toolsets: Optional[list[str]] = None) -> ScriptGrant:
+    """Every tool a script may call (typed stub or ``call_tool``), same tri-state: None → the typed
+    stubs only (no session grant to widen to); a list → that session grant minus
+    SANDBOX_EXCLUDED_TOOLS, so a narrowed session reaches only its own tools and ``[]`` denies all.
+    A grant holding ``tool_call`` also reaches the names only that bridge resolves (hosted
+    connector tools, parked MCP tools), each through the bridge's own session-scoped check.
+    The caller's toolsets ride on the grant as its ``scope`` (see ``ScriptGrant``)."""
+    if enabled_tools is None:
+        return ScriptGrant(SANDBOX_ALLOWED_TOOLS, enabled_toolsets=enabled_toolsets,
+                           disabled_toolsets=disabled_toolsets)
+    return ScriptGrant(set(enabled_tools) - SANDBOX_EXCLUDED_TOOLS, bridged="tool_call" in enabled_tools,
+                       enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
+
+
 def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
-                         sandbox_tools: frozenset, *, timeout: int, max_tool_calls: int,
-                         exec_start: float, session_id: Optional[str] = None,
+                         sandbox_tools: frozenset, callable_tools: ScriptGrant, *, timeout: int,
+                         max_tool_calls: int, exec_start: float, session_id: Optional[str] = None,
                          turn_id: Optional[str] = None, conversation_id: Optional[str] = None) -> str:
     """Per-call script ship: stage hermes_tools.py + script.py in a fresh remote sandbox dir,
     serve file-RPC from a polling thread, run, clean up."""
@@ -632,7 +669,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         rpc_thread = threading.Thread(
             target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
             args=(env, f"{sandbox_dir}/rpc", effective_task_id, tool_call_log, tool_call_counter,
-                  max_tool_calls, sandbox_tools, stop_event, rpc_token, session_id, turn_id, conversation_id))
+                  max_tool_calls, callable_tools, stop_event, rpc_token, session_id, turn_id, conversation_id))
         rpc_thread.start()
         # The token travels in a sourced env file, never in argv. No umask on
         # the launch command: the 700 dirs + explicit 0600 writes cover Hermes'
@@ -675,7 +712,9 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
 
 def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[list[str]],
                     reset: bool = False, session_id: Optional[str] = None,
-                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None) -> str:
+                    turn_id: Optional[str] = None, conversation_id: Optional[str] = None,
+                    enabled_toolsets: Optional[list[str]] = None,
+                    disabled_toolsets: Optional[list[str]] = None) -> str:
     """Run code on the remote terminal backend: the owner's persistent remote session kernel
     (tools/code_kernel_remote.py) first, else the per-call script ship — the fail-open route when
     a kernel cannot be spawned and the only route for hosts that cannot sustain a background process."""
@@ -684,6 +723,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     _cfg = _load_config()
     timeout, max_tool_calls = _cfg.get("timeout", DEFAULT_TIMEOUT), _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
     sandbox_tools, effective_task_id = _sandbox_tools_for(enabled_tools), task_id or "default"
+    callable_tools = _callable_tools_for(enabled_tools, enabled_toolsets, disabled_toolsets)
     env, env_type = _get_or_create_env(effective_task_id)
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
@@ -702,7 +742,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
                 from tools.code_kernel_remote import execute_in_remote_kernel
                 kernel_result = execute_in_remote_kernel(
                     code, env=env, env_type=env_type, task_env_id=effective_task_id,
-                    sandbox_tools=frozenset(sandbox_tools), timeout=timeout,
+                    sandbox_tools=frozenset(sandbox_tools), callable_tools=callable_tools, timeout=timeout,
                     max_tool_calls=max_tool_calls, reset=bool(reset),
                     idle_exit=int(_cfg.get("kernel_idle_timeout", 1800)),
                     session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
@@ -715,7 +755,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
             logger.info("remote session kernel unavailable on %s; using per-call path", env_type)
         except Exception as exc:
             return _remote_failure(exc, exec_start, 0)
-        return _run_remote_per_call(env, env_type, code, effective_task_id, sandbox_tools,
+        return _run_remote_per_call(env, env_type, code, effective_task_id, sandbox_tools, callable_tools,
                                     timeout=timeout, max_tool_calls=max_tool_calls, exec_start=exec_start,
                                     session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
 
@@ -731,12 +771,17 @@ def execute_code(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
 ) -> str:
     """Run Python in the session's persistent kernel (local) or on the remote terminal backend,
-    with RPC access to a subset of Hermes tools; returns the JSON result string. "Sandbox" means
+    with RPC access to the session's tools; returns the JSON result string. "Sandbox" means
     the security envelope (env scrubbing, tool whitelist + call budget, output redaction), not an
     isolation jail: default `project` mode runs in the session's cwd with the project venv.
-    ``enabled_tools`` ∩ SANDBOX_ALLOWED_TOOLS; ``reset`` kills the existing kernel first."""
+    Typed stubs: ``enabled_tools`` ∩ SANDBOX_ALLOWED_TOOLS; ``call_tool``: ``enabled_tools`` minus
+    SANDBOX_EXCLUDED_TOOLS (None → the typed stubs only). ``enabled/disabled_toolsets``: the
+    caller's scope, which the script's calls keep when no agent is calling (``ScriptGrant``).
+    ``reset`` kills the existing kernel first."""
     # Fail closed under a terminal-policy refusal scope: the routed profile's terminal
     # policy is unresolved, so refuse rather than inherit the launch process's ambient policy.
     try:
@@ -795,7 +840,8 @@ def execute_code(
     if env_type != "local" or hosted_scope() is not None:
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
-            conversation_id=conversation_id))
+            conversation_id=conversation_id, enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets))
     from tools.context import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
@@ -807,6 +853,7 @@ def execute_code(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode, _child_cwd),
         child_cwd=_child_cwd, missing_cwd=_missing_cwd,
         sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
+        callable_tools=_callable_tools_for(enabled_tools, enabled_toolsets, disabled_toolsets),
         timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
         max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
         reset=bool(reset), is_interrupted=_is_interrupted,
@@ -916,10 +963,14 @@ def build_execute_code_schema(enabled_sandbox_tools: AbstractSet[str] | None = N
         "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"
         "Available via `from hermes_tools import ...` (each returns a dict):\n\n"
         f"{tool_lines}\n\n"
+        "Any other tool this session can call (agent, MCP and deferred tools included; not "
+        "execute_code itself or tools that wait on the user) runs by name with the arguments a "
+        "direct call takes: `call_tool(\"tool_name\", **args)`, so large inputs can come straight "
+        "from files or computed data, e.g. `content=Path(\"draft.md\").read_text()`.\n\n"
         f"{_schema_limits()}Stdout over "
         "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
-        "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
+        "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry, call_tool`. "
         "json_parse(text) — tolerant "
         "json.loads for terminal() output; shell_quote(s) — shlex.quote for "
         "dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
@@ -959,7 +1010,9 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     return execute_code(code=code or "", task_id=kwargs.get("task_id"),
                         enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
                         session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
-                        conversation_id=kwargs.get("conversation_id"))
+                        conversation_id=kwargs.get("conversation_id"),
+                        enabled_toolsets=kwargs.get("enabled_toolsets"),
+                        disabled_toolsets=kwargs.get("disabled_toolsets"))
 
 
 registry.register(

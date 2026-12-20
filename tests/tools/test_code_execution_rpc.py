@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tools.code_execution_rpc import ScriptGrant
 from tools.code_execution_tool import _sandbox_tools_for, generate_hermes_tools_module
 
 
@@ -109,7 +110,7 @@ class TestSandboxRpcAuthorization(unittest.TestCase):
     def _run_uds_calls(self, enabled_tools, requests):
         from tools.code_execution_rpc import _rpc_server_loop
 
-        allowed_tools = _sandbox_tools_for(enabled_tools)
+        allowed_tools = ScriptGrant(_sandbox_tools_for(enabled_tools))
         dispatched = []
         tool_call_log = []
         tool_call_counter = [0]
@@ -178,7 +179,7 @@ class TestSandboxRpcAuthorization(unittest.TestCase):
     def _run_file_calls(self, enabled_tools, requests):
         from tools.code_execution_tool import _rpc_poll_loop
 
-        allowed_tools = _sandbox_tools_for(enabled_tools)
+        allowed_tools = ScriptGrant(_sandbox_tools_for(enabled_tools))
         dispatched = []
         tool_call_log = []
         tool_call_counter = [0]

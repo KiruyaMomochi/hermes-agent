@@ -94,6 +94,7 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
     from tools import calls as call_path
     from tests.tools._child_env_fixtures import RunToCompletionEnv, run_code
     from tools import terminal_tool
+    from tools.code_execution_rpc import ScriptGrant
     from tools.code_execution_tool import _run_remote_per_call
 
     witness = child_env / "authority.txt"
@@ -120,7 +121,8 @@ def test_rpc_carries_authority_to_real_dispatch(child_env, monkeypatch, transpor
                 else:
                     raw = json.loads(_run_remote_per_call(
                         RunToCompletionEnv(child_env), "ssh", code, "authority-test",
-                        frozenset({"read_file"}), timeout=30, max_tool_calls=2, exec_start=time.monotonic()))
+                        frozenset({"read_file"}), ScriptGrant(frozenset({"read_file"})), timeout=30, max_tool_calls=2,
+                        exec_start=time.monotonic()))
                     assert raw["status"] == "success", raw
                     assert raw["tool_calls_made"] == 1
                     result = json.loads(raw["output"])

@@ -10,7 +10,7 @@ import time
 import pytest
 
 from tools.code_execution_tool import generate_hermes_tools_module
-from tools.code_execution_rpc import _rpc_poll_loop
+from tools.code_execution_rpc import ScriptGrant, _rpc_poll_loop
 
 
 CALLS = {
@@ -65,7 +65,7 @@ def test_generated_file_rpc_kwargs_correlation_and_authority(tmp_path, monkeypat
     stop = threading.Event()
     budget = len(CALLS) + 8
     poller = threading.Thread(target=_rpc_poll_loop, args=(Shell(), str(rpc), "owner", log, counter,
-                               budget, frozenset(CALLS), stop, "right-token"), daemon=True)
+                               budget, ScriptGrant(frozenset(CALLS)), stop, "right-token"), daemon=True)
     poller.start()
     try:
         # Raw clients bypass stub visibility; neither missing nor wrong token may dispatch.
@@ -124,7 +124,7 @@ def test_file_rpc_surrogate_result_is_answered_once(tmp_path, monkeypatch):
     stop = threading.Event()
     monkeypatch.setattr("tools.code_execution_rpc._default_dispatch", lambda *a, **k: dispatch)
     poller = threading.Thread(target=_rpc_poll_loop, args=(Shell(), str(rpc), "owner", [], [0],
-                               10, frozenset({"terminal"}), stop, "tok"), daemon=True)
+                               10, ScriptGrant(frozenset({"terminal"})), stop, "tok"), daemon=True)
     (rpc / "req_000001").write_text(json.dumps({"seq": 1, "token": "tok", "tool": "terminal", "args": {}}))
     poller.start()
     try:
@@ -176,7 +176,7 @@ def test_file_rpc_request_that_cannot_carry_the_token_is_removed_and_later_reque
         (rpc / name).write_text(body)
     (rpc / "req_000009").write_text(json.dumps({"seq": 9, "token": "tok", "tool": "terminal", "args": {}}))
     poller = threading.Thread(target=_rpc_poll_loop, args=(Shell(), str(rpc), "owner", [], [0],
-                               10, frozenset({"terminal"}), stop, "tok"), daemon=True)
+                               10, ScriptGrant(frozenset({"terminal"})), stop, "tok"), daemon=True)
     poller.start()
     try:
         deadline = time.monotonic() + 15

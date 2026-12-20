@@ -29,7 +29,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from tools.code_execution_rpc import RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, tool_errors_since
+from tools.code_execution_rpc import (
+    RpcLog, ScriptGrant, _execute_checked, _private_dirs_cmd, _remote_write, tool_errors_since,
+)
 from tools.code_kernel import RUNNER_CELL_SOURCE, KernelRegistry, lost_state_note, stale_modules_warning
 
 logger = logging.getLogger(__name__)
@@ -376,12 +378,13 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
 
 def execute_in_remote_kernel(
     code: str, *, env, env_type: str, task_env_id: str, sandbox_tools: frozenset,
-    timeout: int, max_tool_calls: int, reset: bool, idle_exit: int = 1800,
+    callable_tools: ScriptGrant, timeout: int, max_tool_calls: int, reset: bool, idle_exit: int = 1800,
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
 ) -> Optional[dict[str, Any]]:
     """Run one cell in the owner's remote kernel. Returns the raw cell result dict (caller
     post-processes output), or ``None`` when no kernel could be spawned (caller falls open to
-    per-call). ``state_lost``/``state_reset``/``reused`` ride in the ``kernel`` sub-dict."""
+    per-call). ``state_lost``/``state_reset``/``reused`` ride in the ``kernel`` sub-dict.
+    ``callable_tools`` is this cell's grant (its poll loop's allow-list), not part of the key."""
     from tools.code_kernel import _resolve_owner
     owner = _resolve_owner(task_env_id)
     kernel, reused, state_reset, lost_why = _acquire_remote_kernel(
@@ -397,7 +400,7 @@ def execute_in_remote_kernel(
         doomed.kill()
     try:
         return _run_attached_cell(kernel, key, code, env=env, task_env_id=task_env_id,
-                                  sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
+                                  callable_tools=callable_tools, timeout=timeout, max_tool_calls=max_tool_calls,
                                   reused=reused, state_reset=state_reset, lost_why=lost_why,
                                   session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
     finally:
@@ -407,7 +410,7 @@ def execute_in_remote_kernel(
 
 
 def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task_env_id: str,
-                       sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
+                       callable_tools: ScriptGrant, timeout: int, max_tool_calls: int,
                        reused: bool, state_reset: bool, lost_why: str,
                        session_id: str | None = None, turn_id: str | None = None,
                        conversation_id: str | None = None) -> dict[str, Any]:
@@ -426,7 +429,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     rpc_thread = threading.Thread(
         target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
         args=(env, f"{kernel.kernel_dir}/rpc", task_env_id, tool_call_log, tool_call_counter,
-              max_tool_calls, sandbox_tools, stop_event, kernel.rpc_token, session_id, turn_id,
+              max_tool_calls, callable_tools, stop_event, kernel.rpc_token, session_id, turn_id,
               conversation_id))
     rpc_thread.start()
     cell_status, cell_payload = "no-result", {}

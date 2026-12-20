@@ -125,6 +125,7 @@ def test_sandbox_execute_code_per_call_leaves_the_session_cwd_alive(tmp_path, at
     """The per-call ``execute_code`` launch enters a scratch dir and deletes it when done. If that dir
     became ``env.cwd``, the "/" cleanup's restore kept it, so every later file op, an absolute read
     included, failed at ``cd`` with "working directory ... does not exist"."""
+    from tools.code_execution_rpc import ScriptGrant
     from tools.code_execution_tool import _run_remote_per_call
 
     project = tmp_path.resolve() / "proj"
@@ -132,7 +133,7 @@ def test_sandbox_execute_code_per_call_leaves_the_session_cwd_alive(tmp_path, at
     (project / "notes.txt").write_text("NOTES\n")
     session_cwd = "/" if at_root else str(project)
     env = _BashSandbox(cwd=session_cwd, timeout=30)
-    ran = json.loads(_run_remote_per_call(env, "ssh", "print('ran')", "per-call-cwd", frozenset(),
+    ran = json.loads(_run_remote_per_call(env, "ssh", "print('ran')", "per-call-cwd", frozenset(), ScriptGrant(frozenset()),
                                           timeout=30, max_tool_calls=1, exec_start=time.monotonic()))
     assert ran["status"] == "success" and ran["output"].strip() == "ran", ran
 
