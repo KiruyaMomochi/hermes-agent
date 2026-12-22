@@ -14,7 +14,7 @@ The `execute_code` tool lets the agent write Python scripts that call Hermes too
 2. Hermes generates a `hermes_tools.py` stub module with RPC functions
 3. Hermes opens a Unix domain socket and starts an RPC listener thread
 4. The script runs in a child process — tool calls travel over the socket back to Hermes
-5. Only the script's `print()` output is returned to the LLM; intermediate tool results never enter the context window
+5. The model receives the script’s output, including explicitly displayed local images. Intermediate tool results stay in Python.
 
 ```python
 # The agent can write scripts like:
@@ -37,7 +37,7 @@ The agent uses `execute_code` when there are:
 - Bulk data filtering or conditional branching
 - Loops over results
 
-The key benefit: intermediate tool results never enter the context window — only the final `print()` output comes back, dramatically reducing token usage.
+Print only the final summary or display a selected image. Intermediate tool results do not consume context.
 
 ## Practical Examples
 
@@ -155,10 +155,27 @@ Security-critical invariants are identical across both modes:
 
 Switching mode changes where scripts run and which interpreter runs them, not what credentials they can see or which tools they can call.
 
+### Local Python helpers and images
+
+For editable helpers, put packages (or symlinks to their package directories) in
+`$HERMES_HOME/code_packages/<sys.implementation.cache_tag>/`, for example
+`~/.hermes/code_packages/cpython-314/mylib/`. A sibling `site-packages` directory
+or symlink can supply missing dependencies from an ABI-compatible environment.
+Reset the kernel after changes. Only the local kernel using Hermes's own interpreter
+appends these paths **after** installed modules. It does not process `.pth` files or change `PYTHONPATH`.
+An activated project interpreter must provide its own dependencies.
+
+When Hitomi is installed, `hitomi.see(image)` can send a PIL image from a local
+cell directly to vision-capable models. Each cell has its own drop directory.
+Text-only routes get the `hitomi://` handle and local path instead. Only explicit
+media sent to the cell's stdout is attached; images from nested tool calls stay
+with those calls.
+
 ## Persistent session kernel
 
 Calls reuse a Python child for the same session, execution mode, interpreter,
-and tool set. Imports, variables, and loaded data can persist between cells.
+and tool set. Local kernels also separate Hermes profiles. Imports, variables,
+and loaded data can persist between cells.
 The child environment is fixed when the kernel starts.
 
 Changing directory with `terminal` (`cd some/dir`) keeps the same kernel: the

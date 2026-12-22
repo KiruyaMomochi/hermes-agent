@@ -1,5 +1,5 @@
 """Session-persistent Python kernels for execute_code: one child per (owner, mode,
-interpreter, tool-set), one code cell per call, state survives across cwd changes.
+interpreter, tool-set, profile), one code cell per call, state survives across cwd changes.
 
 Constraints, in order: (1) SAME security envelope as per-call (``_build_child_env``
 scrubbing, ``_rpc_server_loop`` token + per-cell tool budget, ANSI strip + secret
@@ -8,7 +8,7 @@ timeout/interrupt kills the process tree and drops the registry entry; state los
 deliberate (a cell cannot be interrupted in place safely). (3) Env frozen at spawn:
 later passthrough is invisible until ``reset=true`` (the result names the kernel).
 
-Wire protocol: one JSON request per stdin line ``{"id", "code"}``; replies framed on
+Wire protocol: one JSON request per stdin line ``{"id", "code", "cwd", "hitomi_drop"}``; replies framed on
 stdout as ``<SENTINEL> <byte-length>\\n<json>`` with a per-kernel random SENTINEL from
 the env. Bytes outside frames are raw fd output attributed to the running cell (calls
 are serialized per kernel). A forged frame can only fake its own cell result.
@@ -44,6 +44,7 @@ from hermes_cli._subprocess_compat import agent_job_prefix
 from tools.code_execution_rpc import RpcLog, ScriptGrant, dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.results import truncation_notice
+from tools.terminal_media import CellMedia
 from tools.terminal_tool_result import _cwd_fallback_note
 
 logger = logging.getLogger(__name__)
@@ -285,6 +286,15 @@ def _start_parent_process_watchdog():
 
 _start_parent_process_watchdog()
 
+# Late, kernel-only search path: no .pth execution, no shadowing installed
+# packages and no PYTHONPATH inheritance by subprocesses launched in a cell.
+_packages = os.environ.pop("HERMES_KERNEL_PACKAGES", "")
+if _packages:
+    sys.path.append(_packages)
+    _deps = os.path.join(_packages, "site-packages")
+    if os.path.isdir(_deps):
+        sys.path.append(_deps)
+
 _real_stdout = sys.stdout
 
 {RUNNER_CELL_SOURCE}
@@ -320,6 +330,27 @@ def _reply(payload):
     _real_stdout.buffer.flush()
 
 
+@contextlib.contextmanager
+def _cell_media_env(drop):
+    # Only the local runner speaks the host's drop protocol. fd 1, not the redirected
+    # sys.stdout, is the pipe seen by hitomi.see() and by subprocesses of this cell.
+    keys = ("HITOMI_DROP", "HITOMI_PIPE", "HITOMI_REMOTE", "HITOMI_REMOTE_PIPE")
+    saved = [(key, os.environ.pop(key, None)) for key in keys]
+    try:
+        if drop:
+            os.environ["HITOMI_DROP"] = drop
+            with contextlib.suppress(OSError):
+                pipe = os.fstat(1)
+                os.environ["HITOMI_PIPE"] = "%d:%d" % (pipe.st_dev, pipe.st_ino)
+        yield
+    finally:
+        for key, value in saved:
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def main():
     execution_count = 0
     for line in sys.stdin:
@@ -331,7 +362,8 @@ def main():
         except ValueError:
             continue
         execution_count += 1
-        payload, full_stdout = run_cell(request, execution_count)
+        with _cell_media_env(request.get("hitomi_drop")):
+            payload, full_stdout = run_cell(request, execution_count)
         payload["stdout_spill_path"] = (
             _spill(full_stdout, "cell_%06d_stdout.txt" % execution_count)
             if payload["stdout_clipped"] else ""
@@ -418,12 +450,18 @@ class _BoundedBuffer:
     """Raw fd bytes: the first *cap*, then a notice counting the rest. Head only: these bytes are redacted
     after ``drain``, and a kept tail could start inside a secret whose recognizable prefix was dropped."""
 
-    def __init__(self):
+    def __init__(self, media: CellMedia | None = None):
+        self.media = media
+        self.sealed = False
         self.lock = threading.Lock()
         self.head, self.omitted = bytearray(), 0
 
     def append(self, data: bytes, cap: int) -> None:
         with self.lock:
+            if self.sealed:
+                return
+            if self.media:
+                data = self.media.feed_fd(data)
             kept = data[:max(0, cap - len(self.head))]
             self.head += kept
             self.omitted += len(data) - len(kept)
@@ -432,8 +470,9 @@ class _BoundedBuffer:
         with self.lock:
             head, omitted = self.head, self.omitted
             self.head, self.omitted = bytearray(), 0
+            suffix = self.media.finish_fd() if self.media else ''
         notice = truncation_notice(omitted, omitted + len(head), unit="bytes") if omitted else ""
-        return head.decode("utf-8", errors="replace") + notice
+        return head.decode("utf-8", errors="replace") + notice + suffix
 
 
 def _kill_process_group(proc) -> None:
@@ -783,6 +822,9 @@ def _stdout_reader(kernel: SessionKernel) -> None:
                     kernel.response_q.put({"status": "kernel-eof"})
                     return
                 body += more
+            # A surviving subprocess may keep writing. Stop feeding this cell's parser
+            # before publishing the reply to the thread that will drain it.
+            kernel.raw.sealed = True
             try:
                 kernel.response_q.put(json.loads(body[:length].decode("utf-8", errors="replace")))
             except ValueError:
@@ -863,6 +905,13 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
     child_env = _build_child_env(rpc_endpoint=rpc_endpoint, rpc_token=kernel.rpc_token,
                                  tmpdir=kernel.tmpdir, child_python=child_python)
     child_env["HERMES_KERNEL_SENTINEL"] = kernel.sentinel
+    # Only Hermes's own interpreter. A separate venv may symlink the same binary.
+    child_env.pop("HERMES_KERNEL_PACKAGES", None)
+    if child_python == sys.executable:
+        from hermes_constants import get_hermes_home
+        packages = get_hermes_home() / "code_packages" / sys.implementation.cache_tag
+        if packages.is_dir():
+            child_env["HERMES_KERNEL_PACKAGES"] = str(packages.absolute())
     # Full clipped stdout spills to the kernel's tmpdir so the agent can read_file the middle.
     child_env["HERMES_KERNEL_SPILL_DIR"] = kernel.tmpdir
     # Generated client reconnects after the RPC server's 300s idle timeout between cells.
@@ -1037,7 +1086,7 @@ def _with_stderr(stdout_text: str, stderr_text: str) -> str:
     return stdout_text + "\n--- stderr ---\n" + stderr_text
 
 
-def _sanitize_cell_spill(kernel: SessionKernel, cell_spill: str) -> str:
+def _sanitize_cell_spill(kernel: SessionKernel, cell_spill: str, media: CellMedia | None = None) -> str:
     """Re-publish a runner-side stdout spill through the host spill writer: read the raw
     file (confined to the kernel tmpdir, non-blocking, regular files only, size-capped),
     hand it to ``_spill_full_stdout`` for the same ANSI-strip + redaction the inline
@@ -1079,7 +1128,7 @@ def _sanitize_cell_spill(kernel: SessionKernel, cell_spill: str) -> str:
                 if fd >= 0:
                     os.close(fd)
             from tools.code_execution_tool import _spill_full_stdout
-            return _spill_full_stdout(raw) or ""
+            return _spill_full_stdout(media.filter_python(raw) if media else raw) or ""
         finally:
             # Drop the raw tmpdir copy either way; through dir_fd when we have one so
             # the unlink cannot escape tmpdir even if a cell replanted an intermediate
@@ -1113,7 +1162,14 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     duration = round(time.monotonic() - exec_start, 2)
     kernel.execution_count = int(payload.get("execution_count", kernel.execution_count + 1))
     stderr_raw = kernel.stderr.drain()
-    stdout_text, stdout_metadata = _truncate_stdout_text(clean(str(payload.get("stdout", "")) + kernel.raw.drain()))
+    # Detach the fd stream at the reply boundary. A later cell must never inherit an
+    # unfinished escape, a partial UTF-8 character, or a previous cell's drop names.
+    raw, kernel.raw = kernel.raw, _BoundedBuffer()
+    media = raw.media
+    python_text = str(payload.get("stdout", ""))
+    if media:
+        python_text = media.filter_python(python_text)
+    stdout_text, stdout_metadata = _truncate_stdout_text(clean(python_text + raw.drain()))
     cell_stderr = clean(str(payload.get("stderr", "")) + stderr_raw)
     cell_status = payload.get("status", "")
     result: dict[str, Any] = {
@@ -1136,7 +1192,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     # leaving a path the warning never mentions.
     cell_spill = str(payload.get("stdout_spill_path", "") or "")
     if cell_spill and payload.get("stdout_clipped"):
-        published = _sanitize_cell_spill(kernel, cell_spill)
+        published = _sanitize_cell_spill(kernel, cell_spill, media)
         if published:
             result["stdout_spill_path"] = published
             result["warning"] = (
@@ -1157,6 +1213,10 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                 "Cell stdout exceeded the inline cap; head shown. "
                 "Re-run with a narrower output slice for the omitted middle."
             )
+    if media and (handles := media.handles()):
+        separator = "\n" if stdout_text and not stdout_text.endswith("\n") else ""
+        stdout_text += separator + clean(handles)  # filenames are cell-chosen text too
+        result["output"] = stdout_text
     stale_warning = stale_modules_warning(payload)
     if stale_warning:
         result["warning"] = " ".join(filter(None, [result.get("warning"), stale_warning]))
@@ -1210,7 +1270,7 @@ def execute_in_session_kernel(
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
     missing_cwd: str = "",
 ) -> str:
-    """Run one cell in the (owner, mode, python, typed-stub tools) session kernel. The owner is the
+    """Run one cell in the (owner, mode, python, typed-stub tools, profile) kernel. The owner is the
     session key (``_resolve_owner``), not the per-turn task id, so state survives across turns.
     ``callable_tools`` is this cell's grant, not part of the key: a session whose tools change
     between turns keeps its kernel."""
@@ -1222,7 +1282,10 @@ def execute_in_session_kernel(
     # executable is NOT realpath'd: venv pythons are symlinks to one shared base interpreter.
     if not os.path.isabs(child_python):
         child_python = os.path.join(child_cwd or os.getcwd(), child_python)
-    key = (_resolve_owner(task_id) or "", mode, child_python, tuple(sorted(sandbox_tools)))
+    # A multiplexed host can bind the same session name to a different profile.
+    # Imports and sys.path live for the lifetime of the child, so isolate them too.
+    from hermes_constants import hermes_home_key
+    key = (_resolve_owner(task_id) or "", mode, child_python, tuple(sorted(sandbox_tools)), hermes_home_key())
     exec_start = time.monotonic()
     kernel, state_reset = _acquire_kernel(key, reset, pinned=is_delegated_child_context())
     try:
@@ -1265,12 +1328,16 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             kernel.tool_call_counter[0] = 0
             kernel.tool_call_log.limit_error = None
             kernel.cell_log_start = len(kernel.tool_call_log)
-            kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
+            # Only this request selects the drop path; the (forgeable) reply never does.
+            media = CellMedia()
+            kernel.raw = _BoundedBuffer(media)
+            kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             kernel.cell_authority = authority
             # Absolute, and never empty: a relative TERMINAL_CWD must not re-apply inside the kernel,
             # and with no usable rung the cell moves back to the staging dir the kernel launched in.
             cell_cwd = child_cwd or kernel.tmpdir  # already physical and absolute
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code, "cwd": cell_cwd}) + "\n").encode("utf-8"))
+            request = {"id": uuid.uuid4().hex, "code": code, "cwd": cell_cwd, "hitomi_drop": media.drop}
+            kernel.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             result = _cell_result(

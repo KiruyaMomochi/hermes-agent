@@ -2,8 +2,9 @@
 """Code Execution Tool -- Programmatic Tool Calling (PTC).
 
 The LLM writes a Python script that calls Hermes tools via RPC, collapsing
-multi-step tool chains into one inference turn; only the script's stdout returns
-to the LLM. Local backend: a persistent per-conversation session kernel
+multi-step tool chains into one inference turn. Only the script's output returns
+to the LLM, including local hitomi.see() images on native vision routes.
+Local backend: a persistent per-conversation session kernel
 (tools/code_kernel.py) over a Unix socket (loopback TCP on Windows). Remote
 backends: a remote session kernel (tools/code_kernel_remote.py) falling open to a
 per-call script ship, tool calls as request files polled via env.execute()
@@ -27,7 +28,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.context import propagate_context_to_thread
+from tools.mcp.schema import _mcp_result_with_native_images
 from tools.registry import registry, tool_error
+from tools.terminal_media import capture_terminal_images
 
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
@@ -982,7 +985,9 @@ def build_execute_code_schema(enabled_sandbox_tools: AbstractSet[str] | None = N
             "type": "object",
             "properties": {
                 "code": {"type": "string",
-                         "description": "Python code to execute; print your final result to stdout."},
+                         "description": "Python code to execute; print your final result to stdout. "
+                                        "In a local kernel with Hitomi installed, hitomi.see(image) "
+                                        "displays a selected image."},
                 "reset": {"type": "boolean", "description": (
                     "Discard the kernel's persistent state and start fresh before running this code.")},
             },
@@ -995,7 +1000,7 @@ def build_execute_code_schema(enabled_sandbox_tools: AbstractSet[str] | None = N
 EXECUTE_CODE_SCHEMA = build_execute_code_schema()
 
 
-def _execute_code_handler(args: dict, **kwargs) -> str:
+def _execute_code_handler(args: dict, **kwargs) -> str | dict:
     """Redirect misdirected calls (terminal's ``command`` arg, non-string ``code``) with an
     actionable error before dispatching to ``execute_code``."""
     if "code" not in args and "command" in args:
@@ -1007,12 +1012,21 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     if code is not None and not isinstance(code, str):
         return tool_error(f"execute_code received a {type(code).__name__} in 'code', but it "
                           "requires Python source as a string. Retry as execute_code(code=\"...\").")
-    return execute_code(code=code or "", task_id=kwargs.get("task_id"),
-                        enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
-                        session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
-                        conversation_id=kwargs.get("conversation_id"),
-                        enabled_toolsets=kwargs.get("enabled_toolsets"),
-                        disabled_toolsets=kwargs.get("disabled_toolsets"))
+    with capture_terminal_images() as paths:
+        text = execute_code(code=code or "", task_id=kwargs.get("task_id"),
+                            enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
+                            session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
+                            conversation_id=kwargs.get("conversation_id"),
+                            enabled_toolsets=kwargs.get("enabled_toolsets"),
+                            disabled_toolsets=kwargs.get("disabled_toolsets"))
+    if not paths:
+        return text
+    try:
+        return _mcp_result_with_native_images(text, paths)
+    except Exception:
+        # The cell already ran. Never turn an embed failure into a reason to repeat it.
+        logger.debug("Cell image attachment failed, keeping Hitomi paths", exc_info=True)
+        return text
 
 
 registry.register(

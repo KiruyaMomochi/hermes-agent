@@ -4,7 +4,7 @@
   "parameters": {
     "properties": {
       "code": {
-        "description": "Python code to execute; print your final result to stdout.",
+        "description": "Python code to execute; print your final result to stdout. In a local kernel with Hitomi installed, hitomi.see(image) displays a selected image.",
         "type": "string"
       },
       "reset": {

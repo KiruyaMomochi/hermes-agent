@@ -2,10 +2,15 @@
 import re
 import secrets
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 DROP_MARKER_RE = re.compile(r"⟦hitomi:drop=([A-Za-z0-9._-]+)⟧")
 _PREFIXES = ("\x1b]1337;", "\x1b_G")
+
+
+def drop_marker(name: str) -> str:
+    return f"⟦hitomi:drop={name}⟧"
 
 
 def new_drop_path() -> Path:
@@ -20,12 +25,13 @@ def new_drop_path() -> Path:
 class StreamingMediaEater:
     """Keep only a short header and a character count, even for unfinished media."""
 
-    def __init__(self):
+    def __init__(self, *, on_drop: Callable[[str], None] | None = None):
         self.hold = ""
         self.mode = ""
         self.header = ""
         self.count = 0
         self.esc = False
+        self._on_drop = on_drop
         self.drops: set[str] = set()
 
     def feed(self, text: str) -> str:
@@ -90,8 +96,12 @@ class StreamingMediaEater:
             name = opts.get("drop", "")
             if (count <= len(_PREFIXES[0]) + 512
                     and re.fullmatch(r"[A-Za-z0-9._-]+", name) and name not in (".", "..")):
+                # A session cell carries references outside its independently clipped streams.
+                if self._on_drop is not None:
+                    self._on_drop(name)
+                    return ""
                 self.drops.add(name)
-                return f"⟦hitomi:drop={name}⟧"
+                return drop_marker(name)
         elif not header.partition(";")[2]:
             return ""
         return f"[hitomi: inline media sequence omitted ({kb} KB)]"
