@@ -2137,16 +2137,16 @@ def _replace_message_content(message: dict, content: Any) -> None:
 _PRUNED_SKILL_RELOAD_NOTICE_HEADER = "[Skills pruned during compression — reload before acting on these tasks]"
 
 
-def _pruned_skill_reload_notice(compressed: list) -> str:
+def _pruned_skill_reload_notice(compressed: list, marker_template: str | None = None) -> str:
     """Reload notice for skills whose bodies were pruned, or ``""``.
-    Scans ``[SKILL_PRUNED: ...]`` markers in the post-compression transcript; first-seen order, deduplicated,
+    Scans stock and profile-specific markers in the post-compression transcript; first-seen order, deduplicated,
     capped at ``_MAX_PRUNED_SKILL_MARKERS``."""
     from agent.context_compressor import _MAX_PRUNED_SKILL_MARKERS, _extract_pruned_skill_names
     names: list = []
     for message in compressed:
         if not isinstance(message, dict):
             continue
-        for name in _extract_pruned_skill_names(_message_text(message)):
+        for name in _extract_pruned_skill_names(_message_text(message), marker_template):
             if name not in names:
                 names.append(name)
     del names[_MAX_PRUNED_SKILL_MARKERS:]
@@ -2864,11 +2864,9 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     if todo_snapshot:
         # If this boundary pruned skill bodies, the policy behind the todos is gone:
         # add a reload notice after TODO_INJECTION_HEADER so both strip together.
-        # Retention parity (#84718): the snapshot below re-injects the imperative verbatim. If this same
-        # boundary pruned skill bodies to [SKILL_PRUNED: ...] markers, the policy that governed those tasks
-        # is gone — couple a reload instruction to the snapshot so the imperative never crosses the boundary
-        # alone.
-        _reload_notice = _pruned_skill_reload_notice(compressed)
+        _reload_notice = _pruned_skill_reload_notice(
+            compressed, getattr(getattr(agent, "context_compressor", None), "_skill_pruned_marker_override", None),
+        )
         if _reload_notice:
             todo_snapshot = f"{todo_snapshot}\n\n{_reload_notice}"
         # Closes the block, so the next strip keeps a user turn merged after it (#137652).
@@ -2987,7 +2985,10 @@ def _salvage_or_refuse_grown_transcript(
         if _rough_out > _rough_in:
             # Todo refresh and user-turn anchoring can tip a break-even result after the compressor checks it.
             from agent.context_compressor import salvage_grown_transcript
-            _salvaged = salvage_grown_transcript(original_messages, compressed, budget=_rough_in)
+            _salvaged = salvage_grown_transcript(
+                original_messages, compressed, budget=_rough_in,
+                skill_safety_rule_override=getattr(agent.context_compressor, "_skill_safety_rule_override", None),
+            )
             if _salvaged is not None:
                 _salv_est = estimate_messages_tokens_rough(_salvaged)
                 if _salv_est < _rough_in:

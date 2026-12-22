@@ -98,6 +98,24 @@ class SummaryDispatchMixin:
             if value:
                 call_kwargs[key] = value
 
+    def _summary_includes_user(self, messages: list[dict[str, Any]]) -> bool:
+        """Both inline and prepared passes scan handoff provenance before deriving focus."""
+        has_user_turn = getattr(self, "_summary_has_user_turn", None)
+        return self._transcript_has_real_user_turn(messages) if has_user_turn is None else has_user_turn
+
+    def _with_focus_guidance(self, instructions: str, focus_topic: Optional[str], has_user_turn: bool) -> str:
+        """Append the last system-prompt section, keeping braces in the redacted topic literal."""
+        if not focus_topic:
+            return instructions
+        template = self._compaction_override("FOCUS_TOPIC_TEMPLATE") if has_user_turn else None
+        if template is not None:
+            guidance = template.replace("{focus_topic}", focus_topic, 1)
+            return "\n\n".join(filter(None, (instructions, guidance)))
+        return f"""{instructions}
+
+FOCUS TOPIC: "{focus_topic}"
+This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
+
     def _summarize_window(
         self, messages: list[dict[str, Any]], turns_to_summarize: list[dict[str, Any]], scan: _HandoffScan,
         focus_topic: Optional[str], memory_context: str, bypass_cooldown: bool,

@@ -265,7 +265,7 @@ class CompactionWindowMixin:
         demoted, calls = list(plan), _tool_calls_by_id(plan)
         changed = 0
         for i in range(start, end):
-            if self._demote_tool_result_at(demoted, i, calls, _PRUNE_MIN_CHARS):
+            if self._demote_tool_result_at(demoted, i, calls, _PRUNE_MIN_CHARS, marker_template=self._skill_pruned_marker_override):
                 changed += 1
             elif (plan[i].get("role") == "tool" and plan[i].get("content")
                   and (isinstance(plan[i]["content"], (list, dict))

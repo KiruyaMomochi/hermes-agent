@@ -106,7 +106,9 @@ def excerpt_running_turn(rows: list[dict[str, Any]], engine: Any) -> None:
             continue
         if len(body) <= share:
             continue
-        excerpt = body if is_unread_excerpt(original) else unread_excerpt_stub(name, args, body)
+        excerpt = body if is_unread_excerpt(original) else unread_excerpt_stub(
+            name, args, body, getattr(engine, "_skill_pruned_marker_override", None),
+        )
         if len(excerpt) > share:
             excerpt = elide_middle(body, edge, edge)
         if len(excerpt) >= len(body):
@@ -247,13 +249,13 @@ def tool_output_text(tool_name: str, content: str) -> str:
     return "\n".join(parts) if parts else content
 
 
-def unread_excerpt_stub(tool_name: str, tool_args: str, content: str) -> str:
+def unread_excerpt_stub(tool_name: str, tool_args: str, content: str, marker_template: str | None = None) -> str:
     """Stub for an unread tool result that must still give way (it alone exceeds the tail's hard share).
 
     A one-line summary leaves the model unable to tell what it lost, so it re-runs the call — side effects
     included — or answers blind. Keep the beginning and the end of the output and say how to page the rest,
     the same way the compaction stub points at session history (#137105)."""
-    summary = _cc()._summarize_tool_result(tool_name, tool_args, content)
+    summary = _cc()._summarize_tool_result(tool_name, tool_args, content, marker_template)
     output_text = tool_output_text(tool_name, content)
     if len(output_text) <= _UNREAD_STUB_EXCERPT_CHARS * 2:
         return summary
@@ -267,7 +269,9 @@ def unread_excerpt_stub(tool_name: str, tool_args: str, content: str) -> str:
     )
 
 
-def fallback_tool_action(tool_name: str, tool_args: str, msg: dict[str, Any], text: str) -> str:
+def fallback_tool_action(
+    tool_name: str, tool_args: str, msg: dict[str, Any], text: str, marker_template: str | None = None,
+) -> str:
     """Static-fallback Completed-Actions line for one dropped tool row, summarized from the whole
     (redacted) result: eliding a JSON envelope first broke it, so terminal's ``executed: false`` refusal
     marker was lost and a refused call read as one that ran. A row the prune already shortened (marked
@@ -283,7 +287,7 @@ def fallback_tool_action(tool_name: str, tool_args: str, msg: dict[str, Any], te
         summary = content.partition(_UNREAD_NOTE_SEP)[0].rsplit(ARCHIVE_POINTER_SEP, 1)[0]
         return cc._compact_fallback_turn(summary)
     raw = cc._redact_compaction_text(content) if isinstance(content, str) else text
-    return cc._compact_fallback_turn(cc._summarize_tool_result(tool_name, tool_args, raw or ""))
+    return cc._compact_fallback_turn(cc._summarize_tool_result(tool_name, tool_args, raw or "", marker_template))
 
 
 class ProactivePruneMixin:
@@ -385,7 +389,9 @@ class ProactivePruneMixin:
         from tools.results import archive_pruned_originals, discard_archives
         from agent.context_compressor_tail import with_pruned_row_skill_safety_rule
         pruned_msgs, archives, unarchived = archive_pruned_originals(messages, pruned_msgs, session_id)
-        pruned_msgs = with_pruned_row_skill_safety_rule(messages, pruned_msgs)
+        pruned_msgs = with_pruned_row_skill_safety_rule(
+            messages, pruned_msgs, self._compaction_override("SKILL_SAFETY_RULE"), self._skill_pruned_marker_override,
+        )
         pruned_count -= unarchived
         after = sum(_estimate_msg_budget_tokens(m) for m in pruned_msgs)
         reclaimed = max(0, before - after)
@@ -518,7 +524,7 @@ class ProactivePruneMixin:
     @classmethod
     def _demote_unread_at(
         cls, result: list[dict[str, Any]], idx: int, call_id_to_tool: dict[str, tuple[str, str]],
-        min_prune_chars: int, protected_skills: Optional[set[str]] = None,
+        min_prune_chars: int, protected_skills: Optional[set[str]] = None, *, marker_template: str | None = None,
     ) -> bool:
         """Like ``_demote_tool_result_at`` but keeps a head/tail excerpt: the row is output the model has
         not read yet, so a one-line stub makes it answer blind or re-run the call (#137105). A row the
@@ -533,12 +539,14 @@ class ProactivePruneMixin:
         if (
             msg.get("role") == "tool" and cc._is_demotable_text(content, min_prune_chars)
             and not cc._is_protected_skill_row(tool_name, tool_args, protected_skills)
-            and len(excerpt := unread_excerpt_stub(tool_name, tool_args, content)) < len(content)
+            and len(excerpt := unread_excerpt_stub(tool_name, tool_args, content, marker_template)) < len(content)
         ):
             result[idx] = {**msg, "content": excerpt}
             mark_unread_excerpt(result[idx])
             return True
-        return cls._demote_tool_result_at(result, idx, call_id_to_tool, min_prune_chars, protected_skills)
+        return cls._demote_tool_result_at(
+            result, idx, call_id_to_tool, min_prune_chars, protected_skills, marker_template=marker_template,
+        )
 
     def _pressure_demote_tail(
         self, result: list[dict[str, Any]], prune_boundary: int, protect_tail_tokens: int,
@@ -572,7 +580,7 @@ class ProactivePruneMixin:
             # invites the same blind answer or re-run this PR exists to stop (#137105, kvnloo on #156097).
             demote = self._demote_unread_at if i in pending_round else self._demote_tool_result_at
             original = result[i]
-            if demote(result, i, call_id_to_tool, min_prune_chars):
+            if demote(result, i, call_id_to_tool, min_prune_chars, marker_template=self._skill_pruned_marker_override):
                 demoted += 1
                 region_tokens += cc._estimate_msg_budget_tokens(result[i]) - cc._estimate_msg_budget_tokens(original)
 

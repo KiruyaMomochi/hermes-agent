@@ -11,6 +11,7 @@ import sqlite3
 import re
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, latched_retire_count, outbound_image_retire_count, outbound_retired_image_ids
@@ -50,7 +51,8 @@ from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX, is_user
 from agent.delegation_context import is_delegated_child_process_context
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, lean_trigger_limit, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
-    elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
+    elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, without_pruned_row_rules,
+    tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
@@ -479,6 +481,7 @@ def _salvage_reduce_todo_snapshot(out: list[dict[str, Any]]) -> None:
 
 def salvage_grown_transcript(
     original: list[dict[str, Any]], candidate: list[dict[str, Any]], budget: Optional[int] = None,
+    *, skill_safety_rule_override: Optional[str] = None,
 ) -> Optional[list[dict[str, Any]]]:
     """Mechanically shrink a compression candidate (copies, cheapest loss first); ``None`` unless strictly smaller.
     Never strips reasoning (text or encrypted items): the result becomes canonical history replay reads."""
@@ -505,7 +508,9 @@ def salvage_grown_transcript(
             and len(content) > _SALVAGE_SUMMARY_MAX_CHARS
             and _looks_like_compaction_summary(msg, content)
         ):
-            msg["content"] = elide_keeping_skill_safety_rule(content, _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+            msg["content"] = elide_keeping_skill_safety_rule(
+                content, _SALVAGE_SUMMARY_MAX_CHARS, skill_safety_rule_override,
+            ) + "\n\n" + _SUMMARY_END_MARKER
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -689,7 +694,12 @@ _PRUNED_TOOL_PLACEHOLDER = "[Old tool output cleared to save context space]"
 
 def _is_summary_stub(content: str) -> bool:
     """True for a ``[tool] ... (N chars)`` summary (a prune-only one may carry the rule) or a lean-tail demotion stub."""
-    return (s := without_skill_safety_rule(content)).startswith("[") and (" chars)" in s or " chars result)" in s) and len(s) < 400 or is_demoted_stub(s)
+    # The marker and archive pointer share the stub's first line; its rule can be arbitrarily long
+    # and the profile which produced it need not be the one reading it.
+    if content.startswith("[skill_view] name="):
+        content = content.partition("\n\n")[0]
+    return (content.startswith("[") and (" chars)" in content or " chars result)" in content)
+            and len(content) < 400) or is_demoted_stub(content)
 
 
 def _is_demotable_text(content: Any, min_prune_chars: int) -> bool:
@@ -710,36 +720,53 @@ def _is_protected_skill_row(tool_name: str, tool_args: str, protected_skills: Op
 # user answer is never re-summarized away on a later prune pass.
 _PRUNE_MIN_CHARS = 200
 
-# Ghost-skill defense: the ONE canonical prune marker; emit sites and presence
-# checks must use the same string so they cannot drift.
-# Ghost-skill defense (#32106): when compaction reduces an old ``skill_view`` result to a 1-line metadata
-# summary, the model still believes the skill is loaded even though its instructions are gone. The marker
-# below is the ONE canonical prune signal — ``_skill_pruned_marker()`` builds it and every presence check
-# matches against the same string, so the emit side and the check side can never drift apart (the original
-# PR #44166 emitted ``[SKILL_PRUNED:`` but presence-checked ``[SKILL_PRUNED]``, making re-injection fire
-# even when the marker had survived).
+# Ghost-skill defense (#32106). Resumed transcripts may mix the stock marker and the pinned profile's spelling.
 SKILL_PRUNED_MARKER_PREFIX = "[SKILL_PRUNED:"
-# Bounds the re-injected "## Pruned Skills" block; newest-referenced win.
 _MAX_PRUNED_SKILL_MARKERS = 20
+_SKILL_PRUNED_MARKER_RE = re.compile(
+    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]]*?reload with skill_view\(name='([^']+)'\)\]?",
+)
 
 
-def _skill_pruned_marker(skill_name: str) -> str:
-    """Return the canonical prune marker for *skill_name* (shared by emit and check sites)."""
+def _validated_skill_marker(template: str | None) -> str | None:
+    """A single-line marker needs a literal on both sides to recover a name embedded in prose."""
+    template = (template or "").strip()
+    prefix, _, suffix = template.partition("{name}")
+    if not prefix or not suffix or "{name}" in suffix or len(template.splitlines()) != 1:
+        return None
+    return template
+
+
+def _skill_pruned_marker(skill_name: str, template: str | None = None) -> str:
+    if template is not None:
+        return template.replace("{name}", skill_name)
     return (
         f"{SKILL_PRUNED_MARKER_PREFIX} content lost in compression; "
         f"reload with skill_view(name='{skill_name}')]"
     )
 
 
-# Anchored on the shared prefix so marker wording changes stay in sync.
-_SKILL_PRUNED_MARKER_RE = re.compile(
-    re.escape(SKILL_PRUNED_MARKER_PREFIX) + r"[^\]]*?reload with skill_view\(name='([^']+)'\)",
-)
+@lru_cache(maxsize=32)
+def _skill_marker_pattern(template: str) -> re.Pattern[str]:
+    # One scan preserves first-seen order across mixed formats. Bound the wildcard: an incomplete
+    # custom tag in a large tool result must not eat the rest of the line or trigger quadratic retries.
+    prefix, _, suffix = template.partition("{name}")
+    custom = re.escape(prefix) + r"([^'\r\n]{1,256}?)" + re.escape(suffix)
+    return re.compile(_SKILL_PRUNED_MARKER_RE.pattern + "|" + custom)
 
 
-def _extract_pruned_skill_names(text: str) -> list[str]:
-    """Return skill names referenced by prune markers in *text*, in order."""
-    return list(dict.fromkeys(m.group(1) for m in _SKILL_PRUNED_MARKER_RE.finditer(text or "")))
+def _has_skill_pruned_marker(text: str, template: str | None = None) -> bool:
+    return SKILL_PRUNED_MARKER_PREFIX in text or (
+        template is not None and _skill_marker_pattern(template).search(text) is not None
+    )
+
+
+def _extract_pruned_skill_names(text: str, template: str | None = None) -> list[str]:
+    """Return skill names referenced by either marker in *text*, in order."""
+    pattern = _skill_marker_pattern(template) if isinstance(template, str) else _SKILL_PRUNED_MARKER_RE
+    # A rule may quote its own template or the summarizer's example. Neither is a skill to reload.
+    names = (m[m.lastindex] for m in pattern.finditer(text or ""))
+    return list(dict.fromkeys(name for name in names if name not in ("{name}", "...")))
 
 
 def _skill_view_failed(content: Any) -> bool:
@@ -750,7 +777,7 @@ def _skill_view_failed(content: Any) -> bool:
         content.startswith("[skill_view] ") and " FAILED" in content.split(" (", 1)[0])
 
 
-def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
+def _collect_ghosted_skill_names(turns: list[dict[str, Any]], template: str | None = None) -> list[str]:
     """Skills about to be lost in compaction, whatever their size: marked or plain ``skill_view`` stubs, raw
     ``skill_view`` bodies, and skills a ``/skill``, bundle or auto-load turn carried inline."""
     from agent.skill_commands import skills_loaded_by_scaffold
@@ -759,7 +786,7 @@ def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
     for msg in turns:
         content = msg.get("content")
         text = _content_text_for_contains(content)
-        names += _extract_pruned_skill_names(text)
+        names += _extract_pruned_skill_names(text, template)
         if msg.get("role") == "user":
             names += skills_loaded_by_scaffold(text)
         elif msg.get("role") == "tool" and not _skill_view_failed(content) and not is_demoted_stub(text):
@@ -770,11 +797,15 @@ def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
 _PRUNED_SKILLS_SECTION_HEADING = "## Pruned Skills"
 
 
-def _reinject_pruned_skill_markers(summary: str, skill_names: list[str]) -> str:
+def _reinject_pruned_skill_markers(summary: str, skill_names: list[str], template: str | None = None) -> str:
     """Deterministically restore prune markers the summarizer dropped.
     Presence is checked against the canonical marker string; the appended block is plain body text (no
     handoff prefix/scaffolding) and is redacted like all others."""
-    missing = [_skill_pruned_marker(name) for name in skill_names if _skill_pruned_marker(name) not in summary]
+    # The model may have faithfully copied old markers. Render them in the current style before
+    # checking for missing names so a single skill never gets both spellings.
+    if template is not None:
+        summary = _SKILL_PRUNED_MARKER_RE.sub(lambda m: _skill_pruned_marker(m[1], template), summary)
+    missing = [marker for name in skill_names if (marker := _skill_pruned_marker(name, template)) not in summary]
     if not missing:
         return summary
     # How to react to the markers is the handoff's Skill Safety Rule (``with_skill_safety_rule``), not repeated here.
@@ -1463,10 +1494,12 @@ def _str_arg(args: dict, key: str, default: str = "") -> str:
     return val if isinstance(val, str) else default if val is None else str(val)
 
 
-def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) -> str:
+def _summarize_tool_result(
+    tool_name: str, tool_args: str, tool_content: str, marker_template: str | None = None,
+) -> str:
     """1-line summary of a tool call + result. Never raises: a malformed historical call must not crash-loop compression."""
     try:
-        return _summarize_tool_result_unguarded(tool_name, tool_args, tool_content)
+        return _summarize_tool_result_unguarded(tool_name, tool_args, tool_content, marker_template)
     except Exception as exc:
         logger.debug("Tool-result summary failed for %s: %s", tool_name, exc)
         _len = len(tool_content) if isinstance(tool_content, str) else 0
@@ -1520,14 +1553,14 @@ def _sum_execute_code(name, args, content, content_len, line_count):
     return f"[execute_code] `{code_preview}` ({line_count} lines output)"
 
 
-def _sum_skill_view(name, args, content, content_len, line_count):
+def _sum_skill_view(args, content, marker_template):
     skill = args.get("name", "?")
     # Ghost-skill defense: any loaded body, however small, leaves the marker saying it is gone and how to reload.
     failed = _result_failure_suffix(content) or (" FAILED" if _skill_view_failed(content) else "")
     # Re-summarizing a stub (fallback summary) keeps that stub's own verdict instead of re-deciding blind.
-    keep = SKILL_PRUNED_MARKER_PREFIX in content if _is_summary_stub(content) else not failed
-    marker = " " + _skill_pruned_marker(str(skill)) if skill != "?" and keep else ""
-    return f"[skill_view] name={skill}{failed} ({content_len:,} chars)" + marker
+    keep = _has_skill_pruned_marker(content, marker_template) if _is_summary_stub(content) else not failed
+    marker = " " + _skill_pruned_marker(str(skill), marker_template) if skill != "?" and keep else ""
+    return f"[skill_view] name={skill}{failed} ({len(content):,} chars)" + marker
 
 
 # Runtime notices that clarify producers persisted as user_response before per-response
@@ -1740,7 +1773,6 @@ _TOOL_RESULT_SUMMARIZERS = {
     "web_extract": _sum_web_extract,
     "delegate_task": _sum_delegate_task,
     "execute_code": _sum_execute_code,
-    "skill_view": _sum_skill_view,
     "skills_list": _sum_skills_list,
     "skill_manage": _sum_skill_manage,
     "vision_analyze": lambda name, args, content, content_len, line_count: (
@@ -1780,12 +1812,16 @@ def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> 
     return f"[{tool_name}]{target} {outcome}"[:_PRUNE_MIN_CHARS - 1]
 
 
-def _summarize_tool_result_unguarded(tool_name: str, tool_args: str, tool_content: str) -> str:
+def _summarize_tool_result_unguarded(
+    tool_name: str, tool_args: str, tool_content: str, marker_template: str | None = None,
+) -> str:
     """Build the summary line (unguarded; see ``_summarize_tool_result``)."""
     args = _json_dict(tool_args)
     content = tool_content or ""
     if (refused := _summarize_refused_tool_result(tool_name, args, content)) is not None:
         return refused
+    if tool_name == "skill_view":
+        return _sum_skill_view(args, content, marker_template)
     content_len = len(content)
     output_text = tool_output_text(tool_name, content)
     line_count = output_text.count("\n") + 1 if output_text.strip() else 0
@@ -1912,6 +1948,8 @@ class ContextCompressor(
 ):
     """Default context engine: prune tool results, protect head/tail, summarize the middle
     with an LLM, and iteratively update the previous summary on later compactions."""
+
+    _skill_pruned_marker_override: str | None = None
 
     @property
     def name(self) -> str:
@@ -2547,7 +2585,7 @@ class ContextCompressor(
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # Pin one profile/version for the lifetime of this compressor, including post-LLM wrapping.
         # New compressors (including /compact's temporary agent) see mtime-cached YAML updates.
-        # Missing/null/non-string values use defaults; an explicit empty string omits the segment.
+        # Empty strings omit optional segments. The parseable skill marker always needs a valid template.
         self._allow_prompt_overrides = (
             not side_agent and not is_delegated_child_process_context()
             and not bool(os.getenv("HERMES_DELEGATED_CHILD"))
@@ -2563,6 +2601,12 @@ class ContextCompressor(
         self._turns_label_override = _prompt_override_value(overrides, "COMPACTION_TURNS_LABEL")
         self._typed_turns_pointer_override = _prompt_override_value(overrides, "COMPACTION_TYPED_TURNS_POINTER")
         self._language_anchor_override = _prompt_override_value(overrides, "COMPACTION_LANGUAGE_ANCHOR")
+        self._auto_focus_topic_override = _prompt_override_value(overrides, "COMPACTION_AUTO_FOCUS_TOPIC")
+        self._focus_topic_template_override = _prompt_override_value(overrides, "COMPACTION_FOCUS_TOPIC_TEMPLATE")
+        self._skill_safety_rule_override = _prompt_override_value(overrides, "COMPACTION_SKILL_SAFETY_RULE")
+        self._skill_pruned_marker_override = _validated_skill_marker(
+            _prompt_override_value(overrides, "COMPACTION_SKILL_PRUNED_MARKER"),
+        )
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
         # Per-model context_length overrides live in custom_providers; without them deferred
@@ -2924,7 +2968,7 @@ class ContextCompressor(
     @staticmethod
     def _demote_tool_result_at(
         result: list[dict[str, Any]], idx: int, call_id_to_tool: dict[str, tuple[str, str]],
-        min_prune_chars: int, protected_skills: Optional[set[str]] = None,
+        min_prune_chars: int, protected_skills: Optional[set[str]] = None, *, marker_template: str | None = None,
     ) -> bool:
         """Replace the tool result at ``idx`` with a 1-line summary; True if modified.
         ``protected_skills`` (lower-cased) spares matching skill_view bodies; None (pressure pass) overrides the guard."""
@@ -2943,7 +2987,7 @@ class ContextCompressor(
         tool_name, tool_args = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
         if _is_protected_skill_row(tool_name, tool_args, protected_skills):
             return False
-        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content, marker_template)}
         return True
 
     def _tail_soft_ceiling(self, token_budget: int) -> int:
@@ -2986,7 +3030,8 @@ class ContextCompressor(
         unread = _pending_tool_round(result)
         pruned += sum(
             (self._demote_unread_at if i in unread else self._demote_tool_result_at)(
-                result, i, call_id_to_tool, min_prune_chars, protected_skills)
+                result, i, call_id_to_tool, min_prune_chars, protected_skills, marker_template=self._skill_pruned_marker_override,
+            )
             for i in range(max(0, prune_boundary))
         )
         # Pass 3: retire image payloads inside the protected tail; re-sent embeds otherwise make
@@ -3180,7 +3225,7 @@ class ContextCompressor(
                     assistant_actions.append(text)
             elif role == "tool":
                 tool_name, tool_args = call_id_to_tool.get(str(msg.get("tool_call_id") or ""), ("unknown", ""))
-                tool_actions.append(fallback_tool_action(tool_name, tool_args, msg, text))
+                tool_actions.append(fallback_tool_action(tool_name, tool_args, msg, text, self._skill_pruned_marker_override))
                 if re.search(r"\b(error|failed|exception|traceback|timeout|timed out|fatal)\b", text, re.IGNORECASE):
                     blockers.append(text[:500])
         return {
@@ -3251,8 +3296,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # routinely cuts [SKILL_PRUNED: ...] markers out of the compacted turns. Re-derive the ghosted
         # skills from the raw turn contents and re-inject deterministically, exactly like the LLM-summary
         # path.
-        _pruned_names = _collect_ghosted_skill_names(turns_to_summarize)
-        del _pruned_names[_MAX_PRUNED_SKILL_MARKERS:]
+        _pruned_names = self._ghosted_skill_names(turns_to_summarize)
         if self._compaction_override("SUMMARY_TEMPLATE") is not None and self._transcript_has_real_user_turn(turns_to_summarize):
             # No model is available to render the custom template. Keep recoverable facts without
             # restoring the engineering headings the profile deliberately replaced.
@@ -3268,12 +3312,20 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         )
         summary = elide(summary, _FALLBACK_SUMMARY_MAX_CHARS)
         # Re-inject AFTER the size cap: markers live at the end, where truncation cuts.
-        summary = _reinject_pruned_skill_markers(summary, _pruned_names)
+        summary = _reinject_pruned_skill_markers(summary, _pruned_names, self._skill_pruned_marker_override)
         return self._augment_summary_lean(summary, turns_to_summarize)
+
+    def _ghosted_skill_names(self, turns: list[dict[str, Any]]) -> list[str]:
+        template = self._skill_pruned_marker_override
+        names = _collect_ghosted_skill_names(turns, template)
+        names += _extract_pruned_skill_names(self._previous_summary or "", template)
+        return list(dict.fromkeys(names))[:_MAX_PRUNED_SKILL_MARKERS]
 
     def _demote_stale_tail_tools(self, messages: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
         """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
-        result, demoted = demote_stale_tail_tools(messages, tail_start, getattr(self, "_session_id", "") or "")
+        result, demoted = demote_stale_tail_tools(
+            messages, tail_start, getattr(self, "_session_id", "") or "", self._skill_pruned_marker_override,
+        )
         if demoted and not self.quiet_mode:
             logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
         return result
@@ -3442,9 +3494,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         summary_budget = self._compute_summary_budget(turns_to_summarize)
         # Ghost-skill defense: LLMs paraphrase [SKILL_PRUNED] markers away; collect the names
         # deterministically BEFORE the call (from the turn LIST, not the bounded text), re-inject after.
-        _pruned_skill_names = list(dict.fromkeys(
-            _collect_ghosted_skill_names(turns_to_summarize) + _extract_pruned_skill_names(self._previous_summary or "")
-        ))[:_MAX_PRUNED_SKILL_MARKERS]
+        _pruned_skill_names = self._ghosted_skill_names(turns_to_summarize)
         # Lean mode even-samples oversized input (one bounded request, never a second).
         if getattr(self, "tail_mode", "lean") == "lean":
             records = self._serialize_records_for_summary(turns_to_summarize)
@@ -3462,9 +3512,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         else:
             typed_turns = []
             content_to_summarize = self._bound_summary_input(self._serialize_for_summary(turns_to_summarize))
-        has_user_turn = getattr(self, "_summary_has_user_turn", None)
-        if has_user_turn is None:
-            has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
+        has_user_turn = self._summary_includes_user(turns_to_summarize)
         messages = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
         messages[1:1] = typed_turns
         if has_user_turn:
@@ -3481,9 +3529,11 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             from agent.agent_runtime_helpers import strip_think_blocks
             content = strip_think_blocks(None, content).strip() or content
             # The summarizer may echo secrets verbatim; redact the output too.
-            summary = _redact_compaction_text(content.strip())
+            summary = without_skill_safety_rule(
+                _redact_compaction_text(content.strip()), self._compaction_override("SKILL_SAFETY_RULE"),
+            )
             # Restore any [SKILL_PRUNED] marker the summarizer paraphrased away (#32106).
-            summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names)
+            summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names, self._skill_pruned_marker_override)
             custom_template = self._compaction_override("SUMMARY_TEMPLATE") if has_user_turn else None
             if custom_template is None or HISTORICAL_TASK_HEADING in custom_template.splitlines():
                 summary = self._ground_historical_task_snapshot(summary, turns_to_summarize)
@@ -3597,12 +3647,7 @@ Use this exact structure:
 {_template_sections}"""
             source_material = labeled("TURNS_LABEL", "TURNS TO SUMMARIZE:", content_to_summarize + _memory_section)
 
-        # Focus guidance goes last so it takes precedence.
-        if focus_topic:
-            instructions += f"""
-
-FOCUS TOPIC: "{focus_topic}"
-This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
+        instructions = self._with_focus_guidance(instructions, focus_topic, has_user_turn)
         return [{"role": "system", "content": instructions}, {"role": "user", "content": source_material}]
 
     @staticmethod
@@ -3621,10 +3666,12 @@ This compaction should PRIORITISE preserving all information related to the focu
             )
         return ""
 
-    @classmethod
-    def _summary_template_sections(cls, _section: dict[str, str], summary_budget: int, _session_log_section: str) -> str:
+    def _summary_template_sections(self, _section: dict[str, str], summary_budget: int, _session_log_section: str) -> str:
         """The ``## ...`` section template shared by the fresh and iterative-update prompts."""
-        _temporal_anchoring_rule = cls._temporal_anchoring_rule()
+        _temporal_anchoring_rule = self._temporal_anchoring_rule()
+        marker_example = "[SKILL_PRUNED: ...reload with skill_view(...)]"
+        if self._skill_pruned_marker_override:
+            marker_example = _skill_pruned_marker("...", self._skill_pruned_marker_override)
         return f"""{HISTORICAL_TASK_HEADING}
 {_section["historical_task"]}
 
@@ -3672,7 +3719,7 @@ the user's correction and record what changed as a result.]
 [Any specific values, error messages, configuration details, or data that would be lost without explicit preservation. NEVER include API keys, tokens, passwords, or credentials — write [REDACTED] instead.]{UNVERIFIED_HYPOTHESES_SECTION}{_session_log_section}
 
 {_PRUNED_SKILLS_SECTION_HEADING}
-[If any [SKILL_PRUNED: ...reload with skill_view(...)] markers appear in the input,
+[If any {marker_example} markers appear in the input,
 repeat each one verbatim here — copy the exact text, do NOT paraphrase, summarize,
 or describe them. These markers tell the agent which skills must be reloaded before
 use. If none appear, omit this section entirely.]
@@ -3876,13 +3923,17 @@ Write only the summary body. Do not include any preamble or prefix."""
             return set()
         return set(range(user_idx + 1, idx))
 
-    @classmethod
-    def _derive_auto_focus_topic(cls, messages: list[dict[str, Any]]) -> Optional[str]:
+    def _derive_auto_focus_topic(self, messages: list[dict[str, Any]]) -> Optional[str]:
         """Infer a compact focus hint from the most recent real user turns."""
+        prefix = "Recent user focus:"
+        if self._summary_includes_user(messages):
+            prefix = self._compaction_override("AUTO_FOCUS_TOPIC", prefix)
+        if not prefix:
+            return None
         candidates: list[str] = []
         for msg in reversed(messages):
             # display_kind notices are operational traffic, not user intent.
-            if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
+            if msg.get("role") != "user" or self._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
                 continue
             text = _redact_compaction_text(_typed_user_text(_turns.extract_human_user_text(msg)).strip())
             if not text:
@@ -3896,7 +3947,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         if not candidates:
             return None
         candidates.reverse()
-        focus = "Recent user focus:\n" + "\n".join(f"- {item}" for item in candidates)
+        focus = prefix + "\n" + "\n".join(f"- {item}" for item in candidates)
         if len(focus) > _AUTO_FOCUS_MAX_CHARS:
             focus = focus[: _AUTO_FOCUS_MAX_CHARS - 1].rstrip() + "…"
         return focus
@@ -4548,7 +4599,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         summary_search_start = 1 if messages and messages[0].get("role") == "system" else 0
         summary_hits = self._find_context_summaries(messages, summary_search_start, len(messages))
         real_user_present = self._transcript_has_real_user_turn(messages)
+        rule = self._compaction_override("SKILL_SAFETY_RULE")
         if not summary_hits:
+            scan.turns_to_summarize = without_pruned_row_rules(turns_to_summarize, rule, self._skill_pruned_marker_override)
             # No handoff anywhere but _previous_summary is set: it came from another session —
             # discard. Never decide this from a compress_end-bounded miss (#83248).
             if self._previous_summary:
@@ -4558,7 +4611,9 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         summary_idx, summary_body = summary_hits[-1]
         if not self._previous_summary:
-            self._previous_summary = "\n\n".join(body for _, body in summary_hits if body) or self._previous_summary
+            # A rule belongs to the assembled transcript, not the iterative summary or the next LLM request.
+            bodies = (without_skill_safety_rule(body, rule) for _, body in summary_hits)
+            self._previous_summary = "\n\n".join(filter(None, bodies)) or self._previous_summary
         # Zero-user provenance (#64650) rides on the newest handoff hit.
         provenance = messages[summary_idx].get(COMPRESSED_SUMMARY_HAS_USER_TURN_KEY)
         if real_user_present:
@@ -4580,7 +4635,10 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         window = [_window_row(idx, msg) for idx, msg in enumerate(messages[compress_start:summary_idx], start=compress_start)]
         window.append(_window_row(summary_idx, messages[summary_idx]))
-        scan.turns_to_summarize = [row for row in window if row is not None] + messages[summary_idx + 1:compress_end]
+        scan.turns_to_summarize = without_pruned_row_rules(
+            [row for row in window if row is not None] + messages[summary_idx + 1:compress_end],
+            rule, self._skill_pruned_marker_override,
+        )
         if summary_idx >= compress_end:
             scan.tail_start = summary_idx + 1
         return scan
@@ -4968,7 +5026,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         head/tail compress at all (#61932); tool-call arguments are never rewritten by pruning."""
         compressed = self._assemble_head(messages, compress_start)
         tail_messages = self._assemble_tail(messages, compress_end, scan.tail_start, scan.summary_indices)
-        summary, compressed, tail_messages = with_skill_safety_rule(summary, compressed, tail_messages)
+        summary, compressed, tail_messages = with_skill_safety_rule(
+            summary, compressed, tail_messages, self._compaction_override("SKILL_SAFETY_RULE"), self._skill_pruned_marker_override,
+        )
         summary_role, merge_into_tail, force_user_leading, first_tail_visible_idx = (
             self._summary_placement(compressed, tail_messages, compress_start)
         )

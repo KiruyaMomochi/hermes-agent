@@ -593,7 +593,7 @@ summarized, and its older images are retired so compaction can still make room.
 A skill's instructions are not kept verbatim forever, but the model is always told when they are
 gone. Every `skill_view` result that a pass stubs or summarizes away (whatever its size) carries
 `[SKILL_PRUNED: content lost in compression; reload with skill_view(name='…')]`, and the summary
-lists each such skill under `## Pruned Skills`. Whenever a marker survives anywhere in the compacted
+lists each such skill under `## Pruned Skills`. By default, when a marker survives in the compacted
 transcript, the handoff summary ends with a `## Skill Safety Rule` telling the model to reload the
 skill before relying on it; fresh sessions never carry that rule in their system prompt, since no
 marker can exist before the first compaction. Skills loaded inline by `/skill-name`, bundles,
@@ -601,6 +601,18 @@ stacked invocations and gateway channel auto-load get the same marker when their
 summarized, and the summary quotes that turn as typed (`/skill-name do X`) rather than the skill
 body. A reload after the boundary returns the full skill again. Skills preloaded with `-s` or
 `skills.auto_load` live in the system prompt and are never compacted.
+
+The main agent's `prompt_overrides.yaml` controls two independent parts of this handoff:
+
+- `COMPACTION_SKILL_PRUNED_MARKER` replaces each one-line marker in summaries and tool stubs.
+  Use exactly one `{name}` with literal text on both sides, e.g. `"[Skill Pruned // {name}]"`.
+  Empty or invalid templates keep the default. Later passes recognize both the stock and current
+  formats, including when collecting names for a preserved task list.
+- `COMPACTION_SKILL_SAFETY_RULE` replaces the whole rule, heading included. A prune-only pass
+  puts it on a pruned tool result until the next handoff. Set it to `""` to omit just the rule.
+
+The compressor reads both settings once at creation. Missing, null or non-string values keep the
+original wording, as do side and delegated agents.
 
 ### Phase 2: Determine Boundaries
 
@@ -667,6 +679,20 @@ Summary budget scales with the amount of content being compressed:
 - Formula: `content_tokens × 0.20` (the `_SUMMARY_RATIO` constant)
 - Minimum: 2,000 tokens
 - Maximum: `min(context_length × 0.05, 12,000)` tokens
+
+**Focus guidance.** The built-in summarizer normally uses the last few user turns as its focus
+unless `/compress <topic>` supplies one. Two independent settings in the profile's
+`prompt_overrides.yaml` control the final paragraph of the summarizer's system prompt:
+
+- `COMPACTION_AUTO_FOCUS_TOPIC` replaces the `Recent user focus:` heading above the redacted
+  list of recent turns. Set it to `""` to skip automatic focus without affecting explicit topics.
+- `COMPACTION_FOCUS_TOPIC_TEMPLATE` replaces the entire guidance paragraph for either kind of
+  topic. For example, `"Keep the context around {focus_topic}."` inserts the redacted topic once;
+  other braces are literal. Set it to `""` to omit the paragraph even for explicit topics.
+
+Missing, null, or non-string values keep the defaults. Inline and prepared summaries use the
+settings captured when the compressor was created. Delegated agents, side agents and sessions
+without user-authored turns retain the built-in focus behavior.
 
 ### Phase 4: Assemble Compressed Messages
 

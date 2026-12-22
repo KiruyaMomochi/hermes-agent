@@ -76,7 +76,7 @@ def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str
 
 
 def demote_stale_tail_tools(
-    messages: list[dict[str, Any]], tail_start: int, session_id: str,
+    messages: list[dict[str, Any]], tail_start: int, session_id: str, marker_template: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Demote tail tool results older than the newest ``_LEAN_TAIL_KEEP_TOOL_ROUNDS`` rounds to recovery stubs;
     skill-marker rows untouched. A demoted ``skill_view`` body carries the canonical reload marker, as its
@@ -84,7 +84,7 @@ def demote_stale_tail_tools(
     each demoted original is archived and its stub names the file (a failed write keeps that row whole). Returns
     a new list (untouched rows shared, demoted copied) and the number of rows demoted."""
     from agent.context_compressor import (
-        SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _result_failure_suffix, _rewritten, _skill_pruned_marker,
+        _has_skill_pruned_marker, _is_summary_stub, _result_failure_suffix, _rewritten, _skill_pruned_marker,
     )
 
     rounds_seen = 0
@@ -104,12 +104,13 @@ def demote_stale_tail_tools(
         content = msg.get("content")
         if msg.get("role") != "tool" or i in protected or not isinstance(content, str):
             continue
-        if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
+        if (len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or _has_skill_pruned_marker(content, marker_template)
+                or _is_summary_stub(content)):
             continue
         stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
         skills = skill_view_names_by_call_id(messages) if skills is None else skills
         if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
-            stub += " " + _skill_pruned_marker(skill)
+            stub += " " + _skill_pruned_marker(skill, marker_template)
         result[i] = _rewritten(msg, stub)
         demoted += 1
     if demoted:  # the demoted originals are saved and named like the window's prune stubs
@@ -120,7 +121,7 @@ def demote_stale_tail_tools(
     return result, demoted
 
 
-# Sent only where ``[SKILL_PRUNED:`` markers exist — after a compaction, riding its handoff — rather than in every
+# Sent only where skill prune markers exist — after a compaction, riding its handoff — rather than in every
 # fresh session's system prompt; adding it to a compacted transcript is the one sanctioned cache break.
 SKILL_SAFETY_HEADING = "## Skill Safety Rule"
 SKILL_SAFETY_RULE = (
@@ -199,54 +200,127 @@ def tail_cut_progress_floor(compressor: Any, messages: list[dict[str, Any]], hea
     return floor if raised >= len(messages) or 0 <= last_user < raised else raised
 
 
-def with_skill_safety_rule(
-    summary: str, head: list[dict[str, Any]], tail: list[dict[str, Any]],
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    """``(summary, head, tail)`` carrying :data:`SKILL_SAFETY_RULE` exactly once when the summary or a kept row holds a
-    prune marker (summary-side ``## Pruned Skills`` markers, Phase-1 and lean-demoted ``skill_view`` stubs). A kept
-    prune-only stub's copy (:func:`with_pruned_row_skill_safety_rule`) moves onto the handoff: compaction is the
-    sanctioned rewrite, and the token-budget tail often keeps a stub the count-protected prune-only tail ruled."""
-    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX
-    from session_rules.turns import _content_text_for_contains
-
-    def unruled(rows):
-        return [{**m, "content": without_skill_safety_rule(m["content"])}
-                if isinstance(m, dict) and m.get("role") != "system" and isinstance(m.get("content"), str)
-                and SKILL_SAFETY_RULE in m["content"] else m for m in rows]
-
-    head, tail = unruled(head), unruled(tail)
-    texts = (summary, *(_content_text_for_contains(m.get("content")) for m in (*head, *tail) if isinstance(m, dict)))
-    if any(SKILL_SAFETY_RULE in text for text in texts) or not any(SKILL_PRUNED_MARKER_PREFIX in t for t in texts):
-        return summary, head, tail
-    return f"{summary}{_SKILL_SAFETY_SUFFIX}", head, tail
-
-
 _SKILL_SAFETY_SUFFIX = f"\n\n{SKILL_SAFETY_RULE}"
 
 
-def without_skill_safety_rule(content: str) -> str:
-    """*content* minus an attached :data:`SKILL_SAFETY_RULE` (a ruled prune stub is still a stub)."""
-    return content.replace(_SKILL_SAFETY_SUFFIX, "")
+def _skill_safety_suffix(override: str | None) -> str:
+    if not isinstance(override, str):
+        return _SKILL_SAFETY_SUFFIX
+    # A YAML literal block normally ends in a newline. The carrier owns both separators.
+    return f"\n\n{rule}" if (rule := override.rstrip()) else ""
 
 
-def elide_keeping_skill_safety_rule(content: str, limit: int) -> str:
-    """``elide(content, limit)`` that keeps an attached rule: the head-only cut would drop it from a long handoff
-    while marker rows beside it survive (anti-growth salvage)."""
-    from agent.compression_marker import elide
-    if SKILL_SAFETY_RULE not in content:
-        return elide(content, limit)
-    return elide(without_skill_safety_rule(content), limit - len(_SKILL_SAFETY_SUFFIX)) + _SKILL_SAFETY_SUFFIX
+def without_skill_safety_rule(content: str, override: str | None = None) -> str:
+    """Peel attached copies of the stock or pinned rule, not arbitrary mentions of the profile's prose."""
+    suffix = _skill_safety_suffix(override) or _SKILL_SAFETY_SUFFIX
+    while content.endswith((_SKILL_SAFETY_SUFFIX, suffix)):
+        content = content.removesuffix(suffix).removesuffix(_SKILL_SAFETY_SUFFIX)
+    return content
 
 
-def with_pruned_row_skill_safety_rule(original: list[dict[str, Any]], pruned: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """*pruned* (a prune-only rewrite of *original*) with the rule on the first row it turned into a prune marker,
-    when no row carries the rule yet: prune-only has no handoff for :func:`with_skill_safety_rule` to ride."""
-    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX
+def without_pruned_row_rules(
+    rows: list[dict[str, Any]], override: str | None, marker_template: str | None,
+) -> list[dict[str, Any]]:
+    """Drop prune-only attachments before summarizing or moving them. Never edit live user/assistant prose."""
+    from agent.context_compressor import _has_skill_pruned_marker, _rewritten
+
+    result = list(rows)
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("role") != "tool":
+            continue
+        text = row.get("content")
+        if isinstance(text, str):
+            body = without_skill_safety_rule(text, override)
+            if body != text and _has_skill_pruned_marker(body, marker_template):
+                result[i] = _rewritten(row, body)
+    return result
+
+
+def with_skill_safety_rule(
+    summary: str, head: list[dict[str, Any]], tail: list[dict[str, Any]],
+    override: str | None = None, marker_template: str | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Move a kept prune-only stub's rule onto the handoff. The token-budget tail often keeps a stub the
+    count-protected prune-only tail ruled. Only a surviving marker warrants an attachment."""
+    from agent.context_compressor import _has_skill_pruned_marker
     from session_rules.turns import _content_text_for_contains
-    if any(SKILL_SAFETY_RULE in _content_text_for_contains(m.get("content")) for m in pruned if isinstance(m, dict)):
-        return pruned
-    for i, (before, after) in enumerate(zip(original, pruned)):
-        content = after.get("content") if isinstance(after, dict) else None
-        if isinstance(content, str) and SKILL_PRUNED_MARKER_PREFIX in content and content != before.get("content"):
-            return [*pruned[:i], {**after, "content": content + _SKILL_SAFETY_SUFFIX}, *pruned[i + 1:]]
-    return pruned
+
+    head = without_pruned_row_rules(head, override, marker_template)
+    tail = without_pruned_row_rules(tail, override, marker_template)
+    summary = without_skill_safety_rule(summary, override)
+    texts = (summary, *(_content_text_for_contains(m.get("content")) for m in (*head, *tail) if isinstance(m, dict)))
+    # Legacy system prompts can already include the stock rule; leave those bytes alone.
+    if override is None and any(SKILL_SAFETY_RULE in t for t in texts):
+        return summary, head, tail
+    if any(_has_skill_pruned_marker(t, marker_template) for t in texts):
+        summary += _skill_safety_suffix(override)
+    return summary, head, tail
+
+
+def elide_keeping_skill_safety_rule(content: str, limit: int, override: str | None = None) -> str:
+    """Reserve room for an attached rule when a long handoff is salvaged beside surviving marker rows."""
+    from agent.compression_marker import ELISION_MARKER_MAX_LEN, elide
+    from session_rules.turns import _SUMMARY_END_MARKER
+
+    # The caller restores the end marker, even when removing it alone brings the body under the cap.
+    content = content.rstrip().removesuffix(_SUMMARY_END_MARKER).rstrip()
+    body = without_skill_safety_rule(content, override)
+    suffix = _skill_safety_suffix(override) if body != content else ""
+    if len(suffix) + ELISION_MARKER_MAX_LEN > limit:
+        return elide(body + suffix, limit)
+    return elide(body, limit - len(suffix)) + suffix
+
+
+def _refresh_handoff_rule(row: dict[str, Any], override: str | None, suffix: str) -> tuple[dict[str, Any], bool]:
+    """A prior handoff can share its row with live text or media. Replace only the rule just before its end."""
+    from agent.context_compressor import _rewritten
+    from session_rules.turns import _SUMMARY_END_MARKER, _part_text, _with_part_text
+
+    content = row.get("content")
+    parts = content if isinstance(content, list) else [content]
+    for i, part in enumerate(parts):
+        text = _part_text(part)
+        if not isinstance(text, str):
+            continue
+        handoff, end, live = text.partition("\n\n" + _SUMMARY_END_MARKER)
+        if not end:
+            continue
+        body = without_skill_safety_rule(handoff, override)
+        if body == handoff:
+            return row, False
+        updated = body + suffix + end + live
+        if updated == text:
+            return row, True
+        changed = _with_part_text(part, updated)
+        if isinstance(content, list):
+            changed = [*parts[:i], changed, *parts[i + 1:]]
+        return _rewritten(row, changed), True
+    return row, False
+
+
+def with_pruned_row_skill_safety_rule(
+    original: list[dict[str, Any]], pruned: list[dict[str, Any]],
+    override: str | None = None, marker_template: str | None = None,
+) -> list[dict[str, Any]]:
+    """Keep one rule on an existing handoff or, without one, on the first ruled or newly pruned stub."""
+    from agent.context_compressor import _has_skill_pruned_marker, _rewritten
+    from session_rules.turns import is_compaction_summary_message
+
+    rows = without_pruned_row_rules(pruned, override, marker_template)
+    suffix = _skill_safety_suffix(override)
+    stub = None
+    for i, (before, row) in enumerate(zip(original, rows)):
+        if not isinstance(row, dict) or row.get("role") == "system":
+            continue
+        content = row.get("content")
+        if row.get("role") == "tool":
+            if (stub is None and isinstance(content, str) and content != before.get("content")
+                    and _has_skill_pruned_marker(content, marker_template)):
+                stub = i
+        elif is_compaction_summary_message(row):
+            rows[i], carried = _refresh_handoff_rule(row, override, suffix)
+            if carried:
+                suffix = ""
+    if suffix and stub is not None:
+        rows[stub] = _rewritten(rows[stub], rows[stub]["content"] + suffix)
+    return rows

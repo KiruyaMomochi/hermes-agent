@@ -1,11 +1,13 @@
 """Compaction wording is fully replaceable and profile/version-pinned per compressor."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agent.context_compressor import ContextCompressor, EPISTEMIC_STANCE_RULE
+from agent.context_compressor_tail import SKILL_SAFETY_RULE
 from agent.delegation_context import delegated_child_context
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
@@ -21,8 +23,8 @@ def _write_overrides(home, preamble=VOICE, **overrides):
     }), encoding="utf-8")
 
 
-def _prompt(compressor, has_user_turn=True):
-    return compressor._build_summary_prompt("source turns", 2048, None, "", has_user_turn)[0]["content"]
+def _prompt(compressor, has_user_turn=True, focus_topic=None):
+    return compressor._build_summary_prompt("source turns", 2048, focus_topic, "", has_user_turn)[0]["content"]
 
 
 @pytest.mark.parametrize("previous", ["", "Earlier work."])
@@ -50,7 +52,11 @@ def test_main_persona_scope_is_pinned_at_construction(scope, monkeypatch):
     home = get_hermes_home()
     _write_overrides(home, COMPACTION_SUMMARY_PREFIX="custom prefix",
                      COMPACTION_SUMMARY_TEMPLATE="## My notes",
-                     COMPACTION_ITERATIVE_INSTRUCTIONS="custom update")
+                     COMPACTION_ITERATIVE_INSTRUCTIONS="custom update",
+                     COMPACTION_AUTO_FOCUS_TOPIC="my focus:",
+                     COMPACTION_FOCUS_TOPIC_TEMPLATE="custom guidance: {focus_topic}",
+                     COMPACTION_SKILL_SAFETY_RULE="custom rule",
+                     COMPACTION_SKILL_PRUNED_MARKER="[Pruned // {name}]")
     if scope in ("delegated", "profile-delegated"):
         with delegated_child_context(profile_home=home if scope == "profile-delegated" else None):
             compressor = ContextCompressor(model="test/model", quiet_mode=True)
@@ -75,8 +81,16 @@ def test_main_persona_scope_is_pinned_at_construction(scope, monkeypatch):
     assert (VOICE in _prompt(compressor)) == (scope == "main-agent")
     assert ("## My notes" in _prompt(compressor)) == (scope == "main-agent")
     assert compressor._summary_prefix_override == ("custom prefix" if scope == "main-agent" else None)
+    assert compressor._skill_safety_rule_override == ("custom rule" if scope == "main-agent" else None)
+    assert compressor._skill_pruned_marker_override == ("[Pruned // {name}]" if scope == "main-agent" else None)
     compressor._previous_summary = "Earlier work."
     assert ("custom update" in _prompt(compressor)) == (scope == "main-agent")
+    focus = compressor._derive_auto_focus_topic([{"role": "user", "content": "hello"}])
+    prompt = _prompt(compressor, focus_topic=focus)
+    if scope == "main-agent":
+        assert prompt.endswith("custom guidance: my focus:\n- hello")
+    else:
+        assert 'FOCUS TOPIC: "Recent user focus:\n- hello"' in prompt
 
 
 @pytest.mark.parametrize("preamble", [None, 42])
@@ -161,11 +175,11 @@ def test_empty_or_non_string_structure_overrides_keep_default_prompt(value):
 def test_custom_structure_is_not_used_without_user_turns():
     baseline = ContextCompressor(model="test/model", quiet_mode=True)
     _write_overrides(get_hermes_home(), COMPACTION_SUMMARY_TEMPLATE="## My notes",
-                     COMPACTION_ITERATIVE_INSTRUCTIONS="my update")
+                     COMPACTION_ITERATIVE_INSTRUCTIONS="my update", COMPACTION_FOCUS_TOPIC_TEMPLATE="")
     customized = ContextCompressor(model="test/model", quiet_mode=True)
     for previous in ("", "Earlier work"):
         baseline._previous_summary = customized._previous_summary = previous
-        assert _prompt(customized, False) == _prompt(baseline, False)
+        assert _prompt(customized, False, "deploy") == _prompt(baseline, False, "deploy")
 
 
 @pytest.mark.parametrize("prefix", ["A nap.\n\nStill sleepy.", ""])
@@ -265,15 +279,210 @@ def test_invalid_prefix_keeps_exact_default_wrapper(prefix):
     assert compressor._with_summary_prefix("body", compressor._summary_prefix_override) == SUMMARY_PREFIX + "\nbody"
 
 
-def test_custom_template_and_wrapper_through_two_compressions():
-    from session_rules.turns import _SUMMARY_END_MARKER, is_compaction_summary_message
-    _write_overrides(get_hermes_home(), COMPACTION_SUMMARY_PREFIX="A nap.", COMPACTION_SUMMARY_TEMPLATE="## My notes")
+def _compressible_conversation():
     compressor = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=100_000,
                                    protect_first_n=1, protect_last_n=2)
     messages = [{"role": "system", "content": "System instructions."}] + [
         {"role": "user" if i % 2 == 0 else "assistant", "content": f"Turn {i}: " + "conversation " * 200}
         for i in range(24)
     ]
+    return compressor, messages
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("prefix", [None, "", "剛才聊到：", 42])
+def test_auto_focus_applies_to_inline_and_prepared_summaries(prefix, prepared):
+    from agent.prepared_compaction import PreparedCompaction
+
+    _write_overrides(get_hermes_home(), preamble="", COMPACTION_SUMMARY_TEMPLATE="## Notes",
+                     COMPACTION_AUTO_FOCUS_TOPIC=prefix)
+    compressor, messages = _compressible_conversation()
+    # Rewriting the file after construction must not change a worker's pinned settings.
+    _write_overrides(get_hermes_home(), COMPACTION_AUTO_FOCUS_TOPIC="wrong version")
+    response = MagicMock()
+    response.choices[0].message.content = "## Notes\nRecorded conversation."
+    with patch("agent.context_compressor.call_llm", return_value=response) as call:
+        if prepared:
+            compressor.last_prompt_tokens = compressor.threshold_tokens
+            agent = SimpleNamespace(compression_enabled=True, api_mode="chat_completions")
+            thread = PreparedCompaction().maybe_prepare(agent, compressor, messages, origin="tool-batch")
+            assert thread is not None
+            thread.join(5)
+            assert not thread.is_alive()
+        else:
+            compressor.compress(messages)
+    call.assert_called_once()
+    system = call.call_args.kwargs["messages"][0]["content"]
+    if prefix == "":
+        assert system == "## Notes"
+    else:
+        heading = prefix if isinstance(prefix, str) else "Recent user focus:"
+        assert system.startswith(f'## Notes\n\nFOCUS TOPIC: "{heading}\n- Turn ')
+        assert "Turn 22:" in system
+
+
+@pytest.mark.parametrize("template", [None, "", "留意 {focus_topic}，其他 {literal} 不變。", 42])
+def test_explicit_focus_is_independent_of_auto_focus_and_brace_safe(template):
+    _write_overrides(get_hermes_home(), preamble="", COMPACTION_SUMMARY_TEMPLATE="## Notes",
+                     COMPACTION_AUTO_FOCUS_TOPIC="", COMPACTION_FOCUS_TOPIC_TEMPLATE=template)
+    compressor, messages = _compressible_conversation()
+    topic = '程式碼 {"key": "{focus_topic}"} 和單獨的 }'
+    response = MagicMock()
+    response.choices[0].message.content = "## Notes\nRecorded conversation."
+    with patch("agent.context_compressor.call_llm", return_value=response) as call:
+        compressor.compress(messages, focus_topic=topic, force=True)
+    system = call.call_args.kwargs["messages"][0]["content"]
+    if not isinstance(template, str):
+        assert f'FOCUS TOPIC: "{topic}"' in system
+    elif template:
+        assert system == f"## Notes\n\n留意 {topic}，其他 {{literal}} 不變。"
+    else:
+        assert system == "## Notes"
+
+
+@pytest.mark.parametrize("rule", [None, 42, "", "## 舊筆記\n細節在 {skill_view}。\n"])
+def test_skill_rule_is_pinned_and_replaced_on_resumed_handoffs(rule):
+    from agent.context_compressor import _skill_pruned_marker
+    from session_rules.turns import _SUMMARY_END_MARKER, is_compaction_summary_message
+
+    first, messages = _compressible_conversation()
+    marker = _skill_pruned_marker("pdf")
+    messages[2]["content"] = marker
+    response = MagicMock()
+    response.choices[0].message.content = "## Goal\nRecorded conversation."
+    with patch("agent.context_compressor.call_llm", return_value=response) as call:
+        previous = first.compress(messages, force=True)
+        assert any(SKILL_SAFETY_RULE in m["content"] for m in previous)
+        response.choices[0].message.content += "\n\n" + SKILL_SAFETY_RULE  # Simulate an echoed attachment.
+        for _ in range(2):
+            _write_overrides(get_hermes_home(), COMPACTION_SKILL_SAFETY_RULE=rule)
+            compressor, more = _compressible_conversation()
+            _write_overrides(get_hermes_home(), COMPACTION_SKILL_SAFETY_RULE="wrong version")
+            previous = compressor.compress(previous + more[1:], force=True)
+            handoff, = [m["content"] for m in previous if is_compaction_summary_message(m)]
+            body, end, _ = handoff.partition("\n\n" + _SUMMARY_END_MARKER)
+            assert end and marker in body and "wrong version" not in body
+            assert body.count(SKILL_SAFETY_RULE) == int(not isinstance(rule, str))
+            expected = rule.rstrip() if isinstance(rule, str) else SKILL_SAFETY_RULE
+            if expected:
+                assert body.endswith("\n\n" + expected) and body.count(expected) == 1
+            # The next summarizer gets the marker as data, not the prior handoff's instructions.
+            source = call.call_args.kwargs["messages"][-1]["content"]
+            assert marker in source and SKILL_SAFETY_RULE not in source
+            assert not expected or expected not in source
+
+
+@pytest.mark.parametrize("template", [None, 42, "", "marker", " {name}]", "[{name} ", "[{name}{name}]", "[\n{name}]"])
+def test_invalid_skill_marker_keeps_default(template):
+    from agent.context_compressor import _skill_pruned_marker
+
+    _write_overrides(get_hermes_home(), COMPACTION_SKILL_PRUNED_MARKER=template)
+    compressor, _ = _compressible_conversation()
+    response = MagicMock()
+    response.choices[0].message.content = "## Goal\nDone."
+    with patch("agent.context_compressor.call_llm", return_value=response):
+        summary = compressor._generate_summary([
+            {"role": "user", "content": "Build the report"}, {"role": "assistant", "content": _skill_pruned_marker("pdf")},
+        ])
+    assert "## Pruned Skills\n" + _skill_pruned_marker("pdf") in summary
+
+
+def test_custom_skill_marker_rehydrates_mixed_history_and_todo_names():
+    from agent.context_compressor import _skill_pruned_marker
+    from agent.conversation_compression import _fold_todo_snapshot
+
+    # Regex punctuation and other braces are literal. The latest profile must not leak into the worker.
+    template = "[Skill Pruned // {name}] (+{literal})"
+    _write_overrides(get_hermes_home(), COMPACTION_SKILL_PRUNED_MARKER=template)
+    compressor, _ = _compressible_conversation()
+    _write_overrides(get_hermes_home(), COMPACTION_SKILL_PRUNED_MARKER="[wrong: {name}]")
+    alpha, beta = (template.replace("{name}", name) for name in ("alpha", "beta"))
+    mixed = f"{alpha}\n{_skill_pruned_marker('beta')}\n{_skill_pruned_marker('alpha')}"
+    compressor._previous_summary = "## Pruned Skills\n" + mixed
+    turns = [{"role": "user", "content": "Continue"}]
+    response = MagicMock()
+    response.choices[0].message.content = "## Goal\nDone.\n\n## Pruned Skills\n" + _skill_pruned_marker("beta")
+    with patch("agent.context_compressor.call_llm", return_value=response):
+        summary = compressor._generate_summary(turns)
+    assert summary.count(alpha) == summary.count(beta) == 1 and "[SKILL_PRUNED:" not in summary
+    fallback = compressor._build_static_fallback_summary(turns)
+    assert alpha in fallback and beta in fallback
+    agent = SimpleNamespace(context_compressor=compressor, _todo_store=SimpleNamespace(format_for_injection=lambda: "Todos"))
+    rows = [{"role": "assistant", "content": mixed + "\nExample: " + template}]
+    _fold_todo_snapshot(agent, rows)
+    assert "skill_view(name='alpha'); skill_view(name='beta')" in rows[-1]["content"]
+    assert rows[-1]["content"].count("skill_view(") == 2
+
+
+def test_salvage_preserves_pinned_skill_rule_and_one_end_marker():
+    from agent.context_compressor import (
+        COMPRESSED_SUMMARY_METADATA_KEY, _SALVAGE_SUMMARY_MAX_CHARS, _SUMMARY_END_MARKER, _skill_pruned_marker,
+    )
+    from agent.conversation_compression import _salvage_or_refuse_grown_transcript
+
+    rule = "## 提示\n這份內容已折疊。"
+    _write_overrides(get_hermes_home(), COMPACTION_SKILL_SAFETY_RULE=rule + "\n")
+    compressor, _ = _compressible_conversation()
+    _write_overrides(get_hermes_home(), COMPACTION_SKILL_SAFETY_RULE="wrong version")
+    agent = SimpleNamespace(context_compressor=compressor, session_id="test", _session_db=object())
+    original = [{"role": "user", "content": "x" * 12_000}]
+    ending = f"\n\n{rule}\n\n{_SUMMARY_END_MARKER}"
+    grown = [{"role": "user", COMPRESSED_SUMMARY_METADATA_KEY: True,
+              "content": _skill_pruned_marker("pdf") + "x" * 20_000 + ending}]
+    salvaged, _ = _salvage_or_refuse_grown_transcript(agent, original, grown, None, attempt=None)
+    body = salvaged[0]["content"]
+    assert body.endswith(ending) and body.count(_SUMMARY_END_MARKER) == 1
+    assert len(body) <= _SALVAGE_SUMMARY_MAX_CHARS + len(_SUMMARY_END_MARKER) + 2
+
+
+def test_custom_skill_marker_and_rule_across_prune_only_lean_tail_and_compress():
+    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX
+    from session_rules.turns import _SUMMARY_END_MARKER
+
+    _write_overrides(
+        get_hermes_home(),
+        COMPACTION_SKILL_PRUNED_MARKER="[Skill Pruned // {name}]",
+        COMPACTION_SKILL_SAFETY_RULE="Folded notes.\n",
+    )
+    with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
+        comp = ContextCompressor(
+            model="test/model", quiet_mode=True, threshold_percent=0.5, protect_first_n=2, protect_last_n=4,
+            proactive_prune_tokens=48_000, proactive_prune_min_result_chars=8_000,
+        )
+    turns = [{"role": "user", "content": f"q{i} " + "facts " * 300} if i % 2 == 0
+             else {"role": "assistant", "content": f"a{i} " + "detail " * 1500} for i in range(28)]
+    tool_round = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c0", "type": "function", "function": {"name": "skill_view", "arguments": '{"name":"pdf"}'}}]},
+        {"role": "tool", "tool_call_id": "c0", "content": "P" * 9000},
+    ]
+    for i in range(1, 7):
+        tool_round += [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "terminal", "arguments": '{"cmd":"ls"}'}}]},
+            {"role": "tool", "tool_call_id": f"c{i}", "content": "A" * 9000 if i < 3 else "ok"},
+        ]
+    transcript = turns + [{"role": "user", "content": "build pdf"}, *tool_round,
+                          {"role": "assistant", "content": "done"}, {"role": "user", "content": "latest"}]
+    pruned, count = comp.prune_tool_results_only(transcript, current_tokens=120_000)
+    stub = next(m["content"] for m in pruned if m.get("tool_call_id") == "c0")
+    assert count and "[Skill Pruned // pdf]" in stub and stub.endswith("\n\nFolded notes.")
+    assert SKILL_PRUNED_MARKER_PREFIX not in stub and SKILL_SAFETY_RULE not in stub
+    lean = comp._demote_stale_tail_tools([*tool_round, {"role": "assistant", "content": "done"}], 0)
+    assert "[Skill Pruned // pdf]" in lean[1]["content"]
+    response = MagicMock()
+    response.choices[0].message.content = "## Goal\nBuild a PDF."
+    with patch("agent.context_compressor.call_llm", return_value=response):
+        compacted_text = "\n".join(str(m.get("content", "")) for m in comp.compress(pruned, force=True))
+    assert "[Skill Pruned // pdf]" in compacted_text and SKILL_PRUNED_MARKER_PREFIX not in compacted_text
+    assert compacted_text.count("Folded notes.") == 1 and f"Folded notes.\n\n{_SUMMARY_END_MARKER}" in compacted_text
+
+
+def test_custom_template_and_wrapper_through_two_compressions():
+    from session_rules.turns import _SUMMARY_END_MARKER, is_compaction_summary_message
+    _write_overrides(get_hermes_home(), COMPACTION_SUMMARY_PREFIX="A nap.", COMPACTION_SUMMARY_TEMPLATE="## My notes",
+                     COMPACTION_SKILL_SAFETY_RULE="Only for pruned skills")
+    compressor, messages = _compressible_conversation()
     response = MagicMock()
     response.choices[0].message.content = "## My notes\nI was talking."
     with patch("agent.context_compressor.call_llm", return_value=response) as call:
@@ -282,6 +491,7 @@ def test_custom_template_and_wrapper_through_two_compressions():
         first_handoffs = [m for m in first if is_compaction_summary_message(m)]
         assert len(first_handoffs) == 1
         assert "A nap." in first_handoffs[0]["content"]
+        assert "Only for pruned skills" not in first_handoffs[0]["content"]
         assert _SUMMARY_END_MARKER in first_handoffs[0]["content"]
         more = first + messages[1:]
         second = compressor.compress(more)
