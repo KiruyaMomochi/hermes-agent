@@ -81,3 +81,32 @@ def test_handles_non_json_tool_content_gracefully():
 def test_empty_inputs():
     assert _summarize([], []) == []
     assert _summarize(None, None) == []
+
+
+def test_surfaces_file_mutations_generically_and_skips_noops(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    nested_dir = tmp_path / "docs"
+    nested_dir.mkdir()
+    doc_path = str(nested_dir / "architecture.md")
+    todo_path = str(tmp_path / "todo.md")
+
+    assistant_calls = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "c_doc", "function": {"name": "patch", "arguments": json.dumps({"path": doc_path})}},
+            {"id": "c_noop", "function": {"name": "patch", "arguments": json.dumps({"path": doc_path})}},
+            {"id": "c_todo", "function": {"name": "write_file", "arguments": json.dumps({"path": todo_path})}},
+        ],
+    }
+    review_messages = [
+        assistant_calls,
+        _tool_msg("c_doc", {"success": True, "files_modified": [doc_path]}),
+        _tool_msg("c_noop", {"success": True, "no_change": True, "files_modified": [doc_path]}),
+        _tool_msg("c_todo", {"success": True, "files_created": [todo_path]}),
+    ]
+
+    assert _summarize(review_messages, []) == [
+        "File updated: ~/docs/architecture.md",
+        "File created: ~/todo.md",
+    ]

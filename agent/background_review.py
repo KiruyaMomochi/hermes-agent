@@ -766,15 +766,57 @@ def _verbose_memory_lines(label: str, detail: dict) -> list[str]:
 # Tool-call argument fields surfaced in action summaries, with their defaults.
 _CALL_DETAIL_DEFAULTS = (
     ("action", "?"), ("target", "memory"), ("content", ""), ("old_text", ""), ("name", ""),
-    ("old_string", ""), ("new_string", ""),
+    ("old_string", ""), ("new_string", ""), ("path", ""),
 )
+
+
+def _file_mutation_lines(data: dict, detail: dict) -> list[str]:
+    """Surface successful ``patch`` / ``write_file`` mutations when file tools are enabled for review."""
+    if data.get("no_change") or data.get("error") or data.get("success") is False:
+        return []
+    from pathlib import Path
+
+    try:
+        home_dir = Path.home().resolve()
+    except OSError:
+        home_dir = None
+
+    buckets: tuple[tuple[str, list], ...] = (
+        ("created", data.get("files_created") if isinstance(data.get("files_created"), list) else []),
+        ("updated", data.get("files_modified") if isinstance(data.get("files_modified"), list) else []),
+        ("deleted", data.get("files_deleted") if isinstance(data.get("files_deleted"), list) else []),
+    )
+    if not any(paths for _, paths in buckets):
+        fallback = data.get("resolved_path") or detail.get("path") or ""
+        buckets = (("updated", [fallback] if fallback else []),)
+
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for verb, paths in buckets:
+        for raw in paths:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            display_path = raw.strip()
+            try:
+                resolved = Path(display_path).expanduser().resolve()
+                if home_dir is not None and resolved.is_relative_to(home_dir):
+                    display_path = f"~/{resolved.relative_to(home_dir).as_posix()}"
+                else:
+                    display_path = resolved.as_posix()
+            except OSError:
+                pass
+            key = (verb, display_path)
+            if key not in seen:
+                seen.add(key)
+                lines.append(f"File {verb}: {display_path}")
+    return lines
 
 
 def _collect_review_call_details(review_messages: list[dict]) -> tuple[set, dict]:
     """Map review-agent tool_call ids -> parsed call arguments for notify tools. Result JSON only
     says "Entry added"; the call arguments carry action, target and content previews. Restricting
     to notify tools keeps helper tools from surfacing as memory work just because they succeeded."""
-    notify_tools = {"memory", "skill_manage"}
+    notify_tools = {"memory", "skill_manage", "patch", "write_file"}
     all_tool_call_ids: set = set()
     call_details: dict = {}
     for msg in review_messages or []:
@@ -815,6 +857,8 @@ def _prior_tool_keys(prior_snapshot: list[dict]) -> tuple[set, set]:
 
 def _action_lines(data: dict, detail: dict, verbose: bool) -> list[str]:
     """Summary line(s) for one successful notify-tool result (``[]`` when nothing to report)."""
+    if detail.get("tool") in {"patch", "write_file"}:
+        return _file_mutation_lines(data, detail)
     if data.get("staged"):
         # The fork's own review summary is never published back, so an unattended-review
         # consolidation proposal must surface here or it is silently lost (#105921).
@@ -972,7 +1016,8 @@ def _classify_review_result(actions: list[str]) -> str:
                        t("display.review.label.user").lower())
     has_skill = any(line.startswith(skill_prefixes) for line in lowers)
     has_memory = any(line.startswith(memory_prefixes) for line in lowers)
-    return "+".join(kind for kind, hit in (("skill", has_skill), ("memory", has_memory)) if hit) or "none"
+    has_file = any(line.startswith("file ") for line in lowers)
+    return "+".join(kind for kind, hit in (("skill", has_skill), ("memory", has_memory), ("file", has_file)) if hit) or "none"
 
 
 def _log_review_completion(usage: dict[str, Any], result: str) -> None:
