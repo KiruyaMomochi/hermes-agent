@@ -145,9 +145,13 @@ def _normalize_cua_target(target: Optional[str]) -> Optional[str]:
     return stripped if isinstance(target, str) and (stripped := target.strip()) else None
 
 
+# Target ids that name this host rather than a remote device.
+_LOCAL_CUA_TARGETS = frozenset({"local", "caon"})
+
+
 def _is_remote_cua_target(target: Optional[str]) -> bool:
     norm = _normalize_cua_target(target)
-    return norm is not None and norm not in {"local", "caon"}
+    return norm is not None and norm not in _LOCAL_CUA_TARGETS
 
 
 def desktop_identity(env: Optional[dict[str, str]] = None, *, target: Optional[str] = None) -> str:

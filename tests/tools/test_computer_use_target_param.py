@@ -361,13 +361,13 @@ def test_remote_target_ignores_local_human_lease_but_default_call_is_refused(mon
 def test_remote_target_skips_embedded_daemon_and_local_host_probes(monkeypatch, tmp_path):
     from tools.user_device.binding import bind_process_owner
 
-    # 1. Remote target skips _EmbeddedCuaDaemon even in unrestricted mode, while local/caon keeps it.
+    # 1. Remote target skips _EmbeddedCuaDaemon even in unrestricted mode, while every local alias keeps it.
     remote_unrestricted = cua_backend.CuaDriverBackend(permission_mode="unrestricted", target="remote-win")
-    local_unrestricted = cua_backend.CuaDriverBackend(permission_mode="unrestricted", target="local")
-    caon_unrestricted = cua_backend.CuaDriverBackend(permission_mode="unrestricted", target="caon")
     assert remote_unrestricted._embedded_daemon is None
-    assert local_unrestricted._embedded_daemon is not None
-    assert caon_unrestricted._embedded_daemon is not None
+    assert "local" in cua_backend._LOCAL_CUA_TARGETS
+    for alias in cua_backend._LOCAL_CUA_TARGETS:
+        local_unrestricted = cua_backend.CuaDriverBackend(permission_mode="unrestricted", target=alias)
+        assert local_unrestricted._embedded_daemon is not None, alias
 
     # 2. Remote target display identity stays stable across local Bot Desktop DISPLAY changes.
     (tmp_path / "bot-desktop").mkdir(parents=True)
