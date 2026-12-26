@@ -7,7 +7,7 @@ import pytest
 from agent.skill_utils import TIER_LOCAL, TIER_PROJECT, parse_frontmatter
 from tools import skills_tool
 from tools.builtin.files import tool as file_tools
-from tools.file_skill_advisory import matching_skills
+from tools.file_skill_advisory import matching_docs, matching_skills
 
 
 @pytest.fixture
@@ -41,20 +41,26 @@ def test_covers_normalization():
     assert "covers" not in fm
 
 
+def _configure(home, **skills):
+    (home / "config.yaml").write_text(json.dumps({"skills": skills}))
+
+
 def test_matching_and_home_boundaries(coverage, monkeypatch):
     workspace, _, _ = coverage
-    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/home/yozakura")))
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/home/alice")))
     assert matching_skills(["flake.nix", "nix/module.nix", "flake.lock"], workspace) == ["nix-infra"]
-    for path in ("/home/kyaru/Projects/nix/flake.nix", "/home/yozakura/notes/a.nix"):
-        assert matching_skills([path], workspace) == ["nix-infra"]
+    assert matching_skills(["/home/alice/notes/a.nix"], workspace) == ["nix-infra"]
+    assert matching_skills(["/home/bob/Projects/nix/flake.nix"], workspace) == []
+    _configure(workspace, advisory_workspace_roots=["/home/bob"])
+    assert matching_skills(["/home/bob/Projects/nix/flake.nix"], workspace) == ["nix-infra"]
     assert matching_skills(["../a.nix", "/tmp/a.nix", "/etc/nixos/a.nix", "a.py"], workspace) == []
 
 
 def test_dotfile_relative_to_home(coverage, monkeypatch):
     workspace, skills, _ = coverage
-    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/home/yozakura")))
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/home/alice")))
     (skills / "nix-infra" / "SKILL.md").write_text("---\nname: ssh\ncovers: '.ssh/config'\n---\n")
-    assert matching_skills(["/home/yozakura/.ssh/config"], workspace) == ["ssh"]
+    assert matching_skills(["/home/alice/.ssh/config"], workspace) == ["ssh"]
 
 
 def test_visibility_and_tool_conditions(coverage, monkeypatch):
@@ -128,3 +134,51 @@ def test_skill_edit_refreshes_coverage(coverage, monkeypatch):
     assert result.get("success"), result
     assert matching_skills(["flake.nix"], workspace) == []
     assert matching_skills(["config.toml"], workspace) == ["nix-infra"]
+
+
+@pytest.fixture
+def notes(coverage, monkeypatch):
+    workspace, _, _ = coverage
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: workspace))
+    monkeypatch.setenv("HOME", str(workspace))
+    directory = workspace / "notes"
+    directory.mkdir()
+    (directory / "infra.md").write_text('---\ncovers: ["infra/**"]\n---\nRead before editing infra.\n')
+    (directory / "plain.md").write_text("No frontmatter.\n")
+    (directory / "index.md").write_text('---\ncovers: ["notes/**"]\n---\nCovers its own directory.\n')
+    (workspace / "infra").mkdir()
+    (workspace / "infra" / "main.tf").write_text("{}\n")
+    _configure(workspace, advisory_doc_dirs=["~/notes"])
+    return workspace, directory
+
+
+def test_doc_dirs_match_by_home_label(notes):
+    workspace, _ = notes
+    assert matching_docs(["infra/main.tf"], workspace) == ["~/notes/infra.md"]
+    assert matching_docs(["a.py"], workspace) == []
+    _configure(workspace)
+    assert matching_docs(["infra/main.tf"], workspace) == []
+
+
+def test_doc_advisory_on_file_tools(notes):
+    workspace, _ = notes
+    target = workspace / "infra" / "main.tf"
+    result = json.loads(file_tools._handle_read_file({"path": str(target)}, session_id="doc-read"))
+    assert "~/notes/infra.md" in result["_skill_advisory"]
+    assert "read_file" in result["_skill_advisory"]
+    patched = json.loads(file_tools._handle_patch(
+        {"path": str(target), "old_string": "{}", "new_string": "{ }"}, session_id="doc-read"))
+    assert "_skill_advisory" not in patched
+
+
+def test_reading_doc_marks_it_seen(notes):
+    workspace, directory = notes
+    opened = json.loads(file_tools._handle_read_file({"path": str(directory / "infra.md")}, session_id="doc-seen"))
+    assert "~/notes/infra.md" not in opened.get("_skill_advisory", "")
+    target = workspace / "infra" / "main.tf"
+    edited = json.loads(file_tools._handle_write_file({"path": str(target), "content": "{}\n"}, session_id="doc-seen"))
+    assert "_skill_advisory" not in edited
+    own = json.loads(file_tools._handle_read_file({"path": str(directory / "index.md")}))
+    assert "~/notes/index.md" not in own.get("_skill_advisory", "")
+    sibling = json.loads(file_tools._handle_read_file({"path": str(directory / "plain.md")}))
+    assert "~/notes/index.md" in sibling["_skill_advisory"]

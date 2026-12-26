@@ -1390,6 +1390,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # and resolved; read-only — creation goes to ~/.hermes/skills/ unless create_dir redirects it.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
+        # Dirs whose *.md files with `covers:` frontmatter are advised (like covering skills) when a
+        # file tool touches a covered path, e.g. ["~/notes"].
+        "advisory_doc_dirs": [],
+        # Extra roots that absolute paths are made relative to before `covers:` matching (the
+        # workspace and home always are), e.g. a second account's home sharing dotfiles.
+        "advisory_workspace_roots": [],
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.

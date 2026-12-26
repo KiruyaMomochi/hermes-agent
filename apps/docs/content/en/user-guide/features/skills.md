@@ -304,6 +304,22 @@ metadata:
 
 Skills without any conditional fields behave exactly as before — they're always shown.
 
+### File-path hints (`covers`)
+
+A skill can list Git-style globs, relative to the workspace or your home directory, under `covers:`. When `read_file`, `write_file`, `patch`, or `search_files` touches a matching path, the result carries a one-time `_skill_advisory` naming the skill.
+
+```yaml
+covers: ["**/*.nix", "**/flake.lock"]
+```
+
+Plain markdown notes outside the skills tree can take part too. Each `*.md` file with `covers:` frontmatter in a directory listed in `skills.advisory_doc_dirs` is advised by its path (for example `~/notes/deploy.md`). Opening that document with a file tool counts as having seen it for the rest of the session. `skills.advisory_workspace_roots` adds roots that absolute paths are made relative to before matching, besides the workspace and home:
+
+```yaml
+skills:
+  advisory_doc_dirs: ["~/notes"]
+  advisory_workspace_roots: ["/home/shared"]
+```
+
 ## Secure Setup on Load
 
 Skills can declare required environment variables without disappearing from discovery:
